@@ -30,6 +30,10 @@ _write_lock: asyncio.Lock | None = None
 _write_lock_loop: asyncio.AbstractEventLoop | None = None
 _conn_init_lock: asyncio.Lock | None = None
 _conn_init_lock_loop: asyncio.AbstractEventLoop | None = None
+_catalog_cache: dict[int, dict[str, Any]] | None = None
+_catalog_cache_version: int = 0
+_catalog_cache_lock: asyncio.Lock | None = None
+_catalog_cache_lock_loop: asyncio.AbstractEventLoop | None = None
 
 _ASYNC_PRAGMAS = (
     "PRAGMA foreign_keys=ON",
@@ -60,6 +64,23 @@ def _get_write_lock() -> asyncio.Lock:
         _write_lock = asyncio.Lock()
         _write_lock_loop = loop
     return _write_lock
+
+
+def _get_catalog_cache_lock() -> asyncio.Lock:
+    """Ambil lock cache katalog untuk event loop yang sedang berjalan."""
+    global _catalog_cache_lock, _catalog_cache_lock_loop
+    loop = asyncio.get_running_loop()
+    if _catalog_cache_lock is None or _catalog_cache_lock_loop is not loop:
+        _catalog_cache_lock = asyncio.Lock()
+        _catalog_cache_lock_loop = loop
+    return _catalog_cache_lock
+
+
+def invalidate_catalog_cache() -> None:
+    """Kosongkan cache katalog produk di RAM agar pembacaan berikutnya memuat ulang dari DB."""
+    global _catalog_cache, _catalog_cache_version
+    _catalog_cache = None
+    _catalog_cache_version += 1
 
 
 async def get_async_conn() -> aiosqlite.Connection:
@@ -108,11 +129,13 @@ async def init_db_async() -> None:
     """Inisialisasi skema database lalu siapkan koneksi aiosqlite persisten."""
     await asyncio.to_thread(init_db)
     await get_async_conn()
+    invalidate_catalog_cache()
 
 
 async def close_db_async() -> None:
     """Tutup koneksi aiosqlite persisten dan reset lock per-loop."""
     global _async_conn, _async_conn_loop, _write_lock, _write_lock_loop, _conn_init_lock, _conn_init_lock_loop
+    global _catalog_cache_lock, _catalog_cache_lock_loop
     if _async_conn is not None:
         try:
             await _async_conn.close()
@@ -124,6 +147,9 @@ async def close_db_async() -> None:
     _write_lock_loop = None
     _conn_init_lock = None
     _conn_init_lock_loop = None
+    _catalog_cache_lock = None
+    _catalog_cache_lock_loop = None
+    invalidate_catalog_cache()
 
 
 async def _fetch_one(sql: str, params: tuple[Any, ...] = ()) -> aiosqlite.Row | None:
@@ -215,6 +241,8 @@ def init_db() -> None:
                 telegram_id     INTEGER UNIQUE NOT NULL,
                 username        TEXT,
                 full_name       TEXT,
+                is_active       INTEGER NOT NULL DEFAULT 1,
+                blocked_at      TEXT,
                 created_at      TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
@@ -272,6 +300,26 @@ def init_db() -> None:
                 updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
+            CREATE TABLE IF NOT EXISTS media_cache (
+                key        TEXT PRIMARY KEY,
+                file_id    TEXT NOT NULL,
+                mtime      REAL,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS broadcast_jobs (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                admin_id     INTEGER NOT NULL,
+                message_text TEXT NOT NULL,
+                status       TEXT NOT NULL DEFAULT 'RUNNING',
+                last_user_id INTEGER NOT NULL DEFAULT 0,
+                total_users  INTEGER NOT NULL DEFAULT 0,
+                sent_count   INTEGER NOT NULL DEFAULT 0,
+                fail_count   INTEGER NOT NULL DEFAULT 0,
+                created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+                finished_at  TEXT
+            );
+
             CREATE INDEX IF NOT EXISTS idx_orders_user   ON orders(user_id);
             CREATE INDEX IF NOT EXISTS idx_orders_ref    ON orders(order_ref);
             CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
@@ -279,6 +327,14 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_orders_pending_status ON orders(status, created_at);
             CREATE INDEX IF NOT EXISTS idx_stocks_prod   ON product_stocks(product_id, is_used);
         """)
+
+        # Migrasi: pastikan kolom is_active dan blocked_at ada di users
+        cols_users = [r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
+        if "is_active" not in cols_users:
+            conn.execute("ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1")
+        if "blocked_at" not in cols_users:
+            conn.execute("ALTER TABLE users ADD COLUMN blocked_at TEXT")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_users_active ON users(is_active, id)")
 
         # Migrasi: pastikan kolom delivery_content ada jika tabel sudah pernah dibuat sebelumnya
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(products)").fetchall()]
@@ -301,6 +357,7 @@ def init_db() -> None:
             _seed_products(conn)
 
     sync_all_products_stock()
+    invalidate_catalog_cache()
     logger.info("Database diinisialisasi: %s", config.DB_PATH)
 
 
@@ -353,11 +410,13 @@ def upsert_user(telegram_id: int, username: str | None, full_name: str) -> None:
     with get_db() as conn:
         conn.execute(
             """
-            INSERT INTO users (telegram_id, username, full_name)
-            VALUES (?, ?, ?)
+            INSERT INTO users (telegram_id, username, full_name, is_active, blocked_at)
+            VALUES (?, ?, ?, 1, NULL)
             ON CONFLICT(telegram_id) DO UPDATE SET
-                username  = excluded.username,
-                full_name = excluded.full_name
+                username   = excluded.username,
+                full_name  = excluded.full_name,
+                is_active  = 1,
+                blocked_at = NULL
             """,
             (telegram_id, username, full_name),
         )
@@ -427,7 +486,9 @@ def add_product(
             """,
             (name, description, price, stock, delivery_content),
         )
-        return cursor.lastrowid  # type: ignore[return-value]
+        product_id = cursor.lastrowid  # type: ignore[assignment]
+    invalidate_catalog_cache()
+    return product_id  # type: ignore[return-value]
 
 
 def update_product_delivery_content(product_id: int, delivery_content: str) -> None:
@@ -437,24 +498,28 @@ def update_product_delivery_content(product_id: int, delivery_content: str) -> N
             "UPDATE products SET delivery_content = ? WHERE id = ?",
             (delivery_content, product_id),
         )
+    invalidate_catalog_cache()
 
 
 def update_product_name(product_id: int, name: str) -> None:
     """Ubah nama produk."""
     with get_db() as conn:
         conn.execute("UPDATE products SET name = ? WHERE id = ?", (name, product_id))
+    invalidate_catalog_cache()
 
 
 def update_product_description(product_id: int, description: str) -> None:
     """Ubah deskripsi produk."""
     with get_db() as conn:
         conn.execute("UPDATE products SET description = ? WHERE id = ?", (description, product_id))
+    invalidate_catalog_cache()
 
 
 def update_product_price(product_id: int, price: int) -> None:
     """Ubah harga produk."""
     with get_db() as conn:
         conn.execute("UPDATE products SET price = ? WHERE id = ?", (price, product_id))
+    invalidate_catalog_cache()
 
 
 def update_product_stock(product_id: int, new_stock: int) -> None:
@@ -464,6 +529,7 @@ def update_product_stock(product_id: int, new_stock: int) -> None:
             "UPDATE products SET stock = ? WHERE id = ?",
             (new_stock, product_id),
         )
+    invalidate_catalog_cache()
 
 
 def adjust_product_stock(product_id: int, delta: int) -> int | None:
@@ -471,6 +537,7 @@ def adjust_product_stock(product_id: int, delta: int) -> int | None:
     Tambah atau kurangi stok produk.
     Mengembalikan nilai stok yang baru.
     """
+    new_stock: int | None = None
     with get_db() as conn:
         prod = conn.execute("SELECT stock FROM products WHERE id = ?", (product_id,)).fetchone()
         if not prod:
@@ -483,7 +550,8 @@ def adjust_product_stock(product_id: int, delta: int) -> int | None:
             new_stock = max(0, current + delta)
 
         conn.execute("UPDATE products SET stock = ? WHERE id = ?", (new_stock, product_id))
-        return new_stock
+    invalidate_catalog_cache()
+    return new_stock
 
 
 def delete_product(product_id: int) -> None:
@@ -501,6 +569,7 @@ def delete_product(product_id: int) -> None:
             # Hard delete jika belum pernah ada transaksi
             conn.execute("DELETE FROM product_stocks WHERE product_id = ?", (product_id,))
             conn.execute("DELETE FROM products WHERE id = ?", (product_id,))
+    invalidate_catalog_cache()
 
 
 # ── Helper: Stock Items (Info Akun Per Unit Stok) ────────────────────────────
@@ -592,6 +661,7 @@ def reserve_stock_for_order(product_id: int, order_id: int, qty: int = 1) -> boo
     if qty <= 0:
         return False
 
+    reserved = False
     with get_db() as conn:
         prod = conn.execute("SELECT stock FROM products WHERE id = ?", (product_id,)).fetchone()
         if not prod:
@@ -623,13 +693,14 @@ def reserve_stock_for_order(product_id: int, order_id: int, qty: int = 1) -> boo
                 (product_id,),
             ).fetchone()["avail"]
             conn.execute("UPDATE products SET stock = ? WHERE id = ?", (avail, product_id))
-            return True
+            reserved = True
         elif prod["stock"] >= qty:
             # Jika produk tanpa pool akun tapi punya manual stock counter
             conn.execute("UPDATE products SET stock = stock - ? WHERE id = ? AND stock >= ?", (qty, product_id, qty))
-            return True
-        else:
-            return False
+            reserved = True
+    if reserved:
+        invalidate_catalog_cache()
+    return reserved
 
 
 def claim_reserved_stock_items(product_id: int, order_id: int, qty: int = 1) -> list[str]:
@@ -709,6 +780,7 @@ def sync_product_stock_count(product_id: int) -> int:
     update stock = COUNT(is_used = 0).
     Jika tidak ada item ready, stock = 0.
     """
+    result = 0
     with get_db() as conn:
         prod = conn.execute("SELECT stock FROM products WHERE id = ?", (product_id,)).fetchone()
         if not prod:
@@ -722,8 +794,11 @@ def sync_product_stock_count(product_id: int) -> int:
         # Jika produk bukan unlimited (-1), atau jika ada item pool:
         if prod["stock"] != -1 or avail > 0:
             conn.execute("UPDATE products SET stock = ? WHERE id = ?", (avail, product_id))
-            return avail
-        return -1
+            result = avail
+        else:
+            result = -1
+    invalidate_catalog_cache()
+    return result
 
 
 def sync_all_products_stock() -> None:
@@ -748,6 +823,7 @@ def sync_all_products_stock() -> None:
                 updates.append((avail, pid))
         if updates:
             conn.executemany("UPDATE products SET stock = ? WHERE id = ?", updates)
+    invalidate_catalog_cache()
 
 
 # ── Helper: Orders ────────────────────────────────────────────────────────────
@@ -953,11 +1029,13 @@ async def upsert_user_async(telegram_id: int, username: str | None, full_name: s
         await _exec_write(
             conn,
             """
-            INSERT INTO users (telegram_id, username, full_name)
-            VALUES (?, ?, ?)
+            INSERT INTO users (telegram_id, username, full_name, is_active, blocked_at)
+            VALUES (?, ?, ?, 1, NULL)
             ON CONFLICT(telegram_id) DO UPDATE SET
-                username  = excluded.username,
-                full_name = excluded.full_name
+                username   = excluded.username,
+                full_name  = excluded.full_name,
+                is_active  = 1,
+                blocked_at = NULL
             """,
             (telegram_id, username, full_name),
         )
@@ -995,24 +1073,85 @@ async def get_user_count_async() -> int:
     return row["cnt"] if row else 0
 
 
+async def mark_users_inactive_async(telegram_ids: Sequence[int]) -> int:
+    """Tandai sekumpulan pengguna sebagai tidak aktif (mis. blokir bot) secara async."""
+    unique_ids = list(dict.fromkeys(int(uid) for uid in telegram_ids))
+    if not unique_ids:
+        return 0
+    now = datetime.now(timezone.utc).isoformat()
+
+    async def _op(conn: aiosqlite.Connection) -> int:
+        updated = 0
+        chunk_size = 500
+        for i in range(0, len(unique_ids), chunk_size):
+            chunk = unique_ids[i : i + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            _, rowcount = await _exec_write(
+                conn,
+                f"UPDATE users SET is_active = 0, blocked_at = ? WHERE telegram_id IN ({placeholders})",
+                [now, *chunk],
+            )
+            updated += max(0, rowcount)
+        return updated
+
+    return await _run_write(_op)
+
+
+async def get_all_active_users_async(after_user_id: int = 0) -> list[aiosqlite.Row]:
+    """Ambil pengguna aktif (is_active = 1) dengan id > after_user_id secara async."""
+    return await _fetch_all(
+        "SELECT id, telegram_id, username, full_name, is_active, created_at "
+        "FROM users WHERE is_active = 1 AND id > ? ORDER BY id ASC",
+        (after_user_id,),
+    )
+
+
+async def get_active_user_count_async() -> int:
+    """Hitung total pengguna aktif (is_active = 1) secara async."""
+    row = await _fetch_one("SELECT COUNT(*) AS cnt FROM users WHERE is_active = 1")
+    return row["cnt"] if row else 0
+
+
 # ── Async Helper: Products ────────────────────────────────────────────────────
 
-async def get_all_products_async(only_in_stock: bool = False) -> list[aiosqlite.Row]:
-    """Ambil daftar produk aktif secara async."""
+async def _ensure_catalog_cache() -> dict[int, dict[str, Any]]:
+    """Pastikan cache katalog produk di RAM terisi dari SQLite secara thread-safe."""
+    global _catalog_cache
+    if _catalog_cache is not None:
+        return _catalog_cache
+
+    async with _get_catalog_cache_lock():
+        while _catalog_cache is None:
+            ver = _catalog_cache_version
+            rows = await _fetch_all("SELECT * FROM products ORDER BY id ASC")
+            loaded = {int(row["id"]): dict(row) for row in rows}
+            if _catalog_cache_version == ver:
+                _catalog_cache = loaded
+                break
+        return _catalog_cache  # type: ignore[return-value]
+
+
+async def get_all_products_async(only_in_stock: bool = False) -> list[dict[str, Any]]:
+    """Ambil daftar produk aktif secara async dari cache RAM."""
+    cache = await _ensure_catalog_cache()
     if only_in_stock:
-        return await _fetch_all(
-            "SELECT * FROM products WHERE is_active = 1 AND (stock > 0 OR stock = -1) ORDER BY id"
-        )
-    return await _fetch_all("SELECT * FROM products WHERE is_active = 1 ORDER BY id")
+        return [
+            dict(prod)
+            for prod in cache.values()
+            if prod["is_active"] == 1 and (prod["stock"] > 0 or prod["stock"] == -1)
+        ]
+    return [dict(prod) for prod in cache.values() if prod["is_active"] == 1]
 
 
-async def get_product_async(product_id: int, include_inactive: bool = False) -> aiosqlite.Row | None:
-    """Ambil detail satu produk secara async."""
-    if include_inactive:
-        return await _fetch_one("SELECT * FROM products WHERE id = ?", (product_id,))
-    return await _fetch_one(
-        "SELECT * FROM products WHERE id = ? AND is_active = 1", (product_id,)
-    )
+async def get_product_async(product_id: int, include_inactive: bool = False) -> dict[str, Any] | None:
+    """Ambil detail satu produk secara async dari cache RAM."""
+    cache = await _ensure_catalog_cache()
+    prod = cache.get(product_id)
+    if prod is None:
+        return None
+    if not include_inactive and prod["is_active"] != 1:
+        return None
+    return dict(prod)
 
 
 async def add_product_async(
@@ -1034,7 +1173,9 @@ async def add_product_async(
         )
         return lastrowid
 
-    return await _run_write(_op)
+    product_id = await _run_write(_op)
+    invalidate_catalog_cache()
+    return product_id
 
 
 _PRODUCT_UPDATABLE_COLUMNS = frozenset(
@@ -1053,6 +1194,7 @@ async def _update_product_column_async(product_id: int, column: str, value: Any)
         )
 
     await _run_write(_op)
+    invalidate_catalog_cache()
 
 
 async def update_product_delivery_content_async(product_id: int, delivery_content: str) -> None:
@@ -1097,7 +1239,9 @@ async def adjust_product_stock_async(product_id: int, delta: int) -> int | None:
         )
         return new_stock
 
-    return await _run_write(_op)
+    new_stock = await _run_write(_op)
+    invalidate_catalog_cache()
+    return new_stock
 
 
 async def delete_product_async(product_id: int) -> None:
@@ -1120,6 +1264,7 @@ async def delete_product_async(product_id: int) -> None:
             await _exec_write(conn, "DELETE FROM products WHERE id = ?", (product_id,))
 
     await _run_write(_op)
+    invalidate_catalog_cache()
 
 
 # ── Async Helper: Stock Items ─────────────────────────────────────────────────
@@ -1159,7 +1304,9 @@ async def add_stock_items_async(product_id: int, items: list[str]) -> int:
         await _sync_product_stock_count_locked(conn, product_id)
         return len(clean_items)
 
-    return await _run_write(_op)
+    count = await _run_write(_op)
+    invalidate_catalog_cache()
+    return count
 
 
 async def get_available_stock_items_async(product_id: int) -> list[aiosqlite.Row]:
@@ -1206,6 +1353,7 @@ async def delete_stock_item_async(stock_id: int) -> None:
             await _sync_product_stock_count_locked(conn, product_id)
 
     await _run_write(_op)
+    invalidate_catalog_cache()
 
 
 async def claim_stock_item_async(product_id: int, order_id: int | None = None) -> str | None:
@@ -1224,7 +1372,9 @@ async def claim_stock_item_async(product_id: int, order_id: int | None = None) -
         await _sync_product_stock_count_locked(conn, product_id)
         return content
 
-    return await _run_write(_op)
+    content = await _run_write(_op)
+    invalidate_catalog_cache()
+    return content
 
 
 async def reserve_stock_for_order_async(product_id: int, order_id: int, qty: int = 1) -> bool:
@@ -1268,7 +1418,10 @@ async def reserve_stock_for_order_async(product_id: int, order_id: int, qty: int
             return True
         return False
 
-    return await _run_write(_op)
+    reserved = await _run_write(_op)
+    if reserved:
+        invalidate_catalog_cache()
+    return reserved
 
 
 async def claim_reserved_stock_items_async(
@@ -1307,7 +1460,9 @@ async def claim_reserved_stock_items_async(
         await _sync_product_stock_count_locked(conn, product_id)
         return contents
 
-    return await _run_write(_op)
+    contents = await _run_write(_op)
+    invalidate_catalog_cache()
+    return contents
 
 
 async def claim_reserved_stock_item_async(product_id: int, order_id: int) -> str | None:
@@ -1348,6 +1503,7 @@ async def release_order_stock_async(order_ref: str) -> None:
         await _sync_product_stock_count_locked(conn, pid)
 
     await _run_write(_op)
+    invalidate_catalog_cache()
 
 
 async def sync_product_stock_count_async(product_id: int) -> int:
@@ -1355,7 +1511,9 @@ async def sync_product_stock_count_async(product_id: int) -> int:
     async def _op(conn: aiosqlite.Connection) -> int:
         return await _sync_product_stock_count_locked(conn, product_id)
 
-    return await _run_write(_op)
+    avail = await _run_write(_op)
+    invalidate_catalog_cache()
+    return avail
 
 
 async def sync_all_products_stock_async() -> None:
@@ -1385,6 +1543,7 @@ async def sync_all_products_stock_async() -> None:
             await _exec_write_many(conn, "UPDATE products SET stock = ? WHERE id = ?", updates)
 
     await _run_write(_op)
+    invalidate_catalog_cache()
 
 
 # ── Async Helper: Orders ──────────────────────────────────────────────────────
@@ -1594,5 +1753,126 @@ async def clear_admin_state_async(telegram_id: int) -> None:
     """Hapus state admin dari database secara async."""
     async def _op(conn: aiosqlite.Connection) -> None:
         await _exec_write(conn, "DELETE FROM admin_states WHERE telegram_id = ?", (telegram_id,))
+
+    await _run_write(_op)
+
+
+# ── Async Helper: Persistent Media Cache ──────────────────────────────────────
+
+async def get_media_cache_async(key: str) -> dict[str, Any] | None:
+    """Ambil entri media_cache berdasarkan key secara async."""
+    row = await _fetch_one(
+        "SELECT key, file_id, mtime, updated_at FROM media_cache WHERE key = ?", (key,)
+    )
+    return dict(row) if row else None
+
+
+async def set_media_cache_async(key: str, file_id: str, mtime: float | None = None) -> None:
+    """Simpan atau perbarui entri media_cache secara async."""
+    now = datetime.now(timezone.utc).isoformat()
+
+    async def _op(conn: aiosqlite.Connection) -> None:
+        await _exec_write(
+            conn,
+            """
+            INSERT INTO media_cache (key, file_id, mtime, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                file_id    = excluded.file_id,
+                mtime      = excluded.mtime,
+                updated_at = excluded.updated_at
+            """,
+            (key, file_id, mtime, now),
+        )
+
+    await _run_write(_op)
+
+
+# ── Async Helper: Broadcast Jobs ──────────────────────────────────────────────
+
+async def create_broadcast_job_async(
+    admin_id: int,
+    message_text: str,
+    total_users: int = 0,
+) -> int:
+    """Buat job broadcast baru dengan status RUNNING secara async."""
+    async def _op(conn: aiosqlite.Connection) -> int:
+        lastrowid, _ = await _exec_write(
+            conn,
+            """
+            INSERT INTO broadcast_jobs (admin_id, message_text, status, total_users)
+            VALUES (?, ?, 'RUNNING', ?)
+            """,
+            (admin_id, message_text, total_users),
+        )
+        return lastrowid
+
+    return await _run_write(_op)
+
+
+async def get_broadcast_job_async(job_id: int) -> dict[str, Any] | None:
+    """Ambil detail satu job broadcast berdasarkan ID secara async."""
+    row = await _fetch_one("SELECT * FROM broadcast_jobs WHERE id = ?", (job_id,))
+    return dict(row) if row else None
+
+
+async def get_running_broadcast_jobs_async() -> list[dict[str, Any]]:
+    """Ambil semua job broadcast yang masih berstatus RUNNING secara async."""
+    rows = await _fetch_all(
+        "SELECT * FROM broadcast_jobs WHERE status = 'RUNNING' ORDER BY id ASC"
+    )
+    return [dict(row) for row in rows]
+
+
+async def update_broadcast_checkpoint_async(
+    job_id: int,
+    last_user_id: int,
+    sent_count: int,
+    fail_count: int,
+) -> None:
+    """Perbarui checkpoint progres job broadcast secara async."""
+    async def _op(conn: aiosqlite.Connection) -> None:
+        await _exec_write(
+            conn,
+            """
+            UPDATE broadcast_jobs
+            SET last_user_id = ?, sent_count = ?, fail_count = ?
+            WHERE id = ?
+            """,
+            (last_user_id, sent_count, fail_count, job_id),
+        )
+
+    await _run_write(_op)
+
+
+async def finish_broadcast_job_async(
+    job_id: int,
+    status: str = "COMPLETED",
+    last_user_id: int | None = None,
+    sent_count: int | None = None,
+    fail_count: int | None = None,
+) -> None:
+    """Tandai job broadcast selesai (COMPLETED/CANCELLED) secara async."""
+    now = datetime.now(timezone.utc).isoformat()
+
+    async def _op(conn: aiosqlite.Connection) -> None:
+        set_clauses = ["status = ?", "finished_at = ?"]
+        params: list[Any] = [status, now]
+        if last_user_id is not None:
+            set_clauses.append("last_user_id = ?")
+            params.append(last_user_id)
+        if sent_count is not None:
+            set_clauses.append("sent_count = ?")
+            params.append(sent_count)
+        if fail_count is not None:
+            set_clauses.append("fail_count = ?")
+            params.append(fail_count)
+        params.append(job_id)
+
+        await _exec_write(
+            conn,
+            f"UPDATE broadcast_jobs SET {', '.join(set_clauses)} WHERE id = ?",
+            params,
+        )
 
     await _run_write(_op)
