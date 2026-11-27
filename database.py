@@ -1699,6 +1699,22 @@ async def get_pending_orders_with_msg_async() -> list[aiosqlite.Row]:
     )
 
 
+async def get_pending_orders_for_sweep_async() -> list[aiosqlite.Row]:
+    """Ambil semua order PENDING untuk diperiksa oleh payment sweeper secara async."""
+    return await _fetch_all(
+        "SELECT * FROM orders WHERE status = 'PENDING' ORDER BY created_at DESC"
+    )
+
+
+async def get_sold_order_count_async(product_id: int) -> int:
+    """Hitung jumlah order terjual/diproses untuk produk tertentu secara async."""
+    row = await _fetch_one(
+        "SELECT COUNT(*) AS cnt FROM orders WHERE product_id = ? AND status IN ('COMPLETED', 'PAID', 'PROCESSING')",
+        (product_id,),
+    )
+    return row["cnt"] if row else 0
+
+
 async def get_user_orders_async(user_db_id: int, limit: int = 10) -> list[aiosqlite.Row]:
     """Ambil daftar order terbaru milik pengguna secara async."""
     return await _fetch_all(

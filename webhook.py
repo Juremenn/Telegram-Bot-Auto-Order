@@ -27,18 +27,31 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     """Inisialisasi DB saat startup dan tutup resource HTTP/Bot saat shutdown."""
-    db.init_db()
+    if db._async_conn is None:
+        await db.init_db_async()
     logger.info("Webhook server siap. Menunggu event dari PayKita...")
     yield
+    is_standalone = True
     try:
-        from bot import close_standalone_bot
-        await close_standalone_bot()
+        import bot as bot_module
+        is_standalone = bot_module._app is None
     except Exception:
-        logger.exception("Gagal menutup standalone Bot client saat shutdown")
-    try:
-        await paykita.close_client()
-    except Exception:
-        logger.exception("Gagal menutup PayKita HTTP client saat shutdown")
+        is_standalone = True
+
+    if is_standalone:
+        try:
+            from bot import close_standalone_bot
+            await close_standalone_bot()
+        except Exception:
+            logger.exception("Gagal menutup standalone Bot client saat shutdown")
+        try:
+            await paykita.close_client()
+        except Exception:
+            logger.exception("Gagal menutup PayKita HTTP client saat shutdown")
+        try:
+            await db.close_db_async()
+        except Exception:
+            logger.exception("Gagal menutup async DB saat shutdown")
 
 
 app = FastAPI(
@@ -155,9 +168,9 @@ async def _process_webhook_event(payload: dict) -> None:
         # Cari order di database (prioritas by reference, fallback by paykita_id)
         order = None
         if reference:
-            order = db.get_order_by_ref(reference)
+            order = await db.get_order_by_ref_async(reference)
         if order is None and paykita_id:
-            order = db.get_order_by_paykita_id(paykita_id)
+            order = await db.get_order_by_paykita_id_async(paykita_id)
 
         if order is None:
             logger.warning(
@@ -190,10 +203,10 @@ async def _process_webhook_event(payload: dict) -> None:
         if new_status == "PAID":
             await _run_fulfillment(order_ref, order)
         elif new_status in ("EXPIRED", "FAILED", "CANCELLED"):
-            db.update_order_status(order_ref, new_status)
-            db.release_order_stock(order_ref)
+            await db.update_order_status_async(order_ref, new_status)
+            await db.release_order_stock_async(order_ref)
         else:
-            db.update_order_status(order_ref, new_status)
+            await db.update_order_status_async(order_ref, new_status)
     except Exception:
         logger.exception("Webhook: gagal memproses event payload=%s", payload)
 

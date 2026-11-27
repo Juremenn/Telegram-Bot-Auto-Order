@@ -60,6 +60,11 @@ _standalone_bot: Bot | None = None
 # Embedded FastAPI/Uvicorn webhook server (dijalankan otomatis bersama bot.py)
 _webhook_server: Any = None
 _webhook_task: asyncio.Task | None = None
+# Centralized payment sweeper task & stop signal
+_payment_sweeper_task: asyncio.Task | None = None
+_payment_sweeper_stop_event: asyncio.Event | None = None
+_SWEEPER_INTERVAL_SECONDS = 12
+_SWEEPER_CONCURRENCY = 5
 
 
 async def _get_bot() -> Bot:
@@ -168,20 +173,42 @@ def print_startup_banner() -> None:
 EFFECT_FIRE = "5104841245755180586"      # 🔥 Efek partikel api di sekitar pesan / layar
 EFFECT_PARTY = "5046509860389126442"     # 🎉 Efek kembang api / celebration burst
 MENU_IMAGE_PATH = os.path.join(os.path.dirname(__file__), "menu.png")
+_MENU_CACHE_KEY = "menu_banner"
 _menu_photo_cache: dict[str, Any] = {"mtime": None, "bytes": None, "file_id": None}
 
 
-def _get_menu_photo_source() -> str | bytes | None:
-    """Ambil file_id cache atau bytes menu.png (hindari baca ulang disk berulang)."""
+def _read_file_bytes(path: str) -> bytes:
+    """Baca file biner dari disk (untuk dijalankan via asyncio.to_thread)."""
+    with open(path, "rb") as f:
+        return f.read()
+
+
+async def _get_menu_photo_source_async() -> str | bytes | None:
+    """Ambil file_id cache (RAM -> DB media_cache) atau bytes menu.png secara async."""
     if not os.path.exists(MENU_IMAGE_PATH):
         return None
     mtime = os.path.getmtime(MENU_IMAGE_PATH)
-    if _menu_photo_cache["mtime"] != mtime or _menu_photo_cache["bytes"] is None:
-        with open(MENU_IMAGE_PATH, "rb") as f:
-            _menu_photo_cache["bytes"] = f.read()
+
+    if _menu_photo_cache.get("mtime") == mtime and _menu_photo_cache.get("file_id"):
+        return _menu_photo_cache["file_id"]
+
+    try:
+        cached = await db.get_media_cache_async(_MENU_CACHE_KEY)
+    except Exception:
+        cached = None
+
+    if cached and cached.get("mtime") == mtime and cached.get("file_id"):
+        _menu_photo_cache["mtime"] = mtime
+        _menu_photo_cache["file_id"] = cached["file_id"]
+        _menu_photo_cache["bytes"] = None
+        return cached["file_id"]
+
+    if _menu_photo_cache.get("mtime") != mtime or _menu_photo_cache.get("bytes") is None:
+        _menu_photo_cache["bytes"] = await asyncio.to_thread(_read_file_bytes, MENU_IMAGE_PATH)
         _menu_photo_cache["mtime"] = mtime
         _menu_photo_cache["file_id"] = None
-    return _menu_photo_cache["file_id"] or _menu_photo_cache["bytes"]
+
+    return _menu_photo_cache.get("file_id") or _menu_photo_cache.get("bytes")
 
 
 async def _send_menu_photo(
@@ -192,9 +219,12 @@ async def _send_menu_photo(
     effect_id: str | None = None,
 ) -> bool:
     """Kirim menu utama bergambar menu.png memakai file_id cache atau fallback bytes."""
-    source = _get_menu_photo_source()
+    source = await _get_menu_photo_source_async()
     if source is None:
         return False
+
+    prev_file_id = _menu_photo_cache.get("file_id")
+    curr_mtime = _menu_photo_cache.get("mtime")
 
     async def _dispatch(photo_arg: str | bytes, with_effect: bool) -> Any:
         kwargs: dict[str, Any] = {
@@ -221,6 +251,9 @@ async def _send_menu_photo(
         if sent is None and isinstance(source, str):
             _menu_photo_cache["file_id"] = None
             fallback_bytes = _menu_photo_cache.get("bytes")
+            if fallback_bytes is None and os.path.exists(MENU_IMAGE_PATH):
+                fallback_bytes = await asyncio.to_thread(_read_file_bytes, MENU_IMAGE_PATH)
+                _menu_photo_cache["bytes"] = fallback_bytes
             if fallback_bytes:
                 try:
                     sent = await _dispatch(fallback_bytes, with_effect=False)
@@ -232,7 +265,13 @@ async def _send_menu_photo(
             return False
 
     if sent and getattr(sent, "photo", None):
-        _menu_photo_cache["file_id"] = sent.photo[-1].file_id
+        new_file_id = sent.photo[-1].file_id
+        _menu_photo_cache["file_id"] = new_file_id
+        if new_file_id and (new_file_id != prev_file_id or isinstance(source, bytes)):
+            try:
+                await db.set_media_cache_async(_MENU_CACHE_KEY, new_file_id, curr_mtime)
+            except Exception:
+                pass
     return sent is not None
 
 
@@ -518,12 +557,12 @@ async def _clear_reply_keyboard(
         pass
 
 
-def _clear_admin_state(user_id: int | None, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def _clear_admin_state(user_id: int | None, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Bersihkan state input admin di memory dan database."""
     context.user_data.pop("admin_state", None)
     context.user_data.pop("new_product", None)
     if user_id:
-        db.clear_admin_state(user_id)
+        await db.clear_admin_state_async(user_id)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -542,7 +581,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         log_customer(user, "Membuka bot (/start)")
 
     # Simpan/perbarui user di database
-    db.upsert_user(
+    await db.upsert_user_async(
         telegram_id=user.id,
         username=user.username,
         full_name=user.full_name,
@@ -615,7 +654,7 @@ async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     log_admin(user, "Memicu perintah /broadcast")
     if context.args:
         text = " ".join(context.args)
-        user_count = db.get_user_count()
+        user_count = await db.get_user_count_async()
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("🚀 Ya, Kirim Broadcast", callback_data="admin_bcast:send")],
             [InlineKeyboardButton("❌ Batal", callback_data="admin_cancel:stock:0")],
@@ -636,7 +675,7 @@ async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             )
             context.user_data["broadcast_text"] = text
             context.user_data["admin_state"] = "BROADCAST_CONFIRM"
-            db.set_admin_state(user.id, "BROADCAST_CONFIRM", {"broadcast_text": text})
+            await db.set_admin_state_async(user.id, "BROADCAST_CONFIRM", {"broadcast_text": text})
         except Exception as e:
             await update.message.reply_text(
                 f"❌ <b>Format HTML pesan tidak valid!</b>\n\n"
@@ -715,10 +754,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         case "back":
             await _handle_back(update, context, parts[1] if len(parts) > 1 else "")
         case "admin":
-            _clear_admin_state(user.id if user else None, context)
+            await _clear_admin_state(user.id if user else None, context)
             await _show_admin_stock_list(update, context, edit=True)
         case "admin_prod":
-            _clear_admin_state(user.id if user else None, context)
+            await _clear_admin_state(user.id if user else None, context)
             if len(parts) > 1 and parts[1].isdigit():
                 await _show_admin_product_detail(update, context, int(parts[1]))
         case "admin_stock":
@@ -745,7 +784,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             if len(parts) >= 3 and parts[2].isdigit():
                 await _handle_admin_edit_start(update, context, field=parts[1], product_id=int(parts[2]))
         case "admin_stk":
-            _clear_admin_state(user.id if user else None, context)
+            await _clear_admin_state(user.id if user else None, context)
             sub_action = parts[1] if len(parts) > 1 else ""
             target_id = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
             if sub_action == "add":
@@ -759,7 +798,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             elif sub_action == "del":
                 await _handle_admin_stock_item_delete(update, context, stock_id=target_id)
         case "admin_cancel":
-            _clear_admin_state(user.id if user else None, context)
+            await _clear_admin_state(user.id if user else None, context)
             await query.answer("↩️ Dibatalkan")
             sub_target = parts[1] if len(parts) > 1 else ""
             target_id = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
@@ -772,7 +811,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             else:
                 await _show_admin_stock_list(update, context, edit=True)
         case "admin_del":
-            _clear_admin_state(user.id if user else None, context)
+            await _clear_admin_state(user.id if user else None, context)
             if len(parts) >= 3 and parts[2].isdigit():
                 sub_action = parts[1]
                 pid = int(parts[2])
@@ -831,7 +870,7 @@ async def _handle_buy(update: Update, context: ContextTypes.DEFAULT_TYPE, produc
     except ValueError:
         return
 
-    product = db.get_product(product_id)
+    product = await db.get_product_async(product_id)
     if product is None:
         await _safe_edit_or_send_text(update, context, text="❌ Produk tidak ditemukan.")
         return
@@ -852,7 +891,7 @@ async def _show_quantity_selector(
     update: Update, context: ContextTypes.DEFAULT_TYPE, product_id: int
 ) -> None:
     """Tampilan pemilihan jumlah unit (bulk order) saat stok > 1 atau unlimited."""
-    product = db.get_product(product_id)
+    product = await db.get_product_async(product_id)
     if not product:
         await _safe_edit_or_send_text(update, context, text="❌ Produk tidak ditemukan.")
         return
@@ -908,7 +947,7 @@ async def _show_order_confirmation(
     update: Update, context: ContextTypes.DEFAULT_TYPE, product_id: int, qty: int
 ) -> None:
     """Tampilan konfirmasi total harga dan jumlah sebelum membuat invoice QRIS."""
-    product = db.get_product(product_id)
+    product = await db.get_product_async(product_id)
     if not product:
         await _safe_edit_or_send_text(update, context, text="❌ Produk tidak ditemukan.")
         return
@@ -942,7 +981,7 @@ async def _handle_buy_custom_start(
     update: Update, context: ContextTypes.DEFAULT_TYPE, product_id: int
 ) -> None:
     """Minta pembeli mengetikkan jumlah unit yang diinginkan."""
-    product = db.get_product(product_id)
+    product = await db.get_product_async(product_id)
     if not product:
         await _safe_edit_or_send_text(update, context, text="❌ Produk tidak ditemukan.")
         return
@@ -980,7 +1019,7 @@ async def _handle_cancel_order(
     if not query or not user:
         return
 
-    order = db.get_order_by_ref(order_ref)
+    order = await db.get_order_by_ref_async(order_ref)
     if not order:
         await query.answer("❌ Pesanan tidak ditemukan.", show_alert=True)
         return
@@ -995,8 +1034,8 @@ async def _handle_cancel_order(
         return
 
     # Update status order menjadi CANCELLED & lepaskan stok yang di-reservasi
-    db.update_order_status(order_ref, "CANCELLED")
-    db.release_order_stock(order_ref)
+    await db.update_order_status_async(order_ref, "CANCELLED")
+    await db.release_order_stock_async(order_ref)
 
     text = (
         f"❌ <b>Pesanan Dibatalkan</b>\n\n"
@@ -1087,9 +1126,9 @@ async def _show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, fo
 # ── Promo / Katalog Produk (Admin Only) ──────────────────────────────────────
 # ══════════════════════════════════════════════════════════════════════════════
 
-def _build_promo_text() -> str:
+async def _build_promo_text() -> str:
     """Generate teks promo katalog produk untuk di-forward/share admin."""
-    products = db.get_all_products()
+    products = await db.get_all_products_async()
 
     lines = [
         "<b>SONEL STORE</b>",
@@ -1130,7 +1169,7 @@ async def _handle_admin_promo_send(
     if user is None or not _is_admin(user.id):
         return
 
-    promo_text = _build_promo_text()
+    promo_text = await _build_promo_text()
 
     await query.answer("✅ Pesan promo dikirim!", show_alert=False)
 
@@ -1179,7 +1218,7 @@ async def _show_admin_promo_preview(
     if user is None or not _is_admin(user.id):
         return
 
-    promo_text = _build_promo_text()
+    promo_text = await _build_promo_text()
 
     header = (
         "📣 <b>Pratinjau Pesan Promo Katalog</b>\n"
@@ -1219,8 +1258,8 @@ async def _show_admin_stock_list(
     if user is None or not _is_admin(user.id):
         return
 
-    products = db.get_all_products()
-    user_count = db.get_user_count()
+    products = await db.get_all_products_async()
+    user_count = await db.get_user_count_async()
 
     text = (
         "👑 <b>Panel Owner – Kelola Produk & Stok</b>\n\n"
@@ -1266,16 +1305,12 @@ async def _show_admin_stock_list(
     await _safe_edit_or_send_text(update, context, text=text, reply_markup=keyboard)
 
 
-def _build_admin_product_detail_content(product, feedback_msg: str | None = None) -> tuple[str, InlineKeyboardMarkup]:
+async def _build_admin_product_detail_content(product, feedback_msg: str | None = None) -> tuple[str, InlineKeyboardMarkup]:
     """Helper untuk membuat teks dan keyboard panel detail produk admin."""
     pid = product["id"]
-    avail_stocks = db.get_available_stock_items(pid)
+    avail_stocks = await db.get_available_stock_items_async(pid)
     # BUG-17: Stok terjual sudah dihapus dari pool — hitung dari tabel orders
-    with db.get_db() as conn:
-        sold_count = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM orders WHERE product_id = ? AND status IN ('COMPLETED', 'PAID', 'PROCESSING')",
-            (pid,),
-        ).fetchone()["cnt"]
+    sold_count = await db.get_sold_order_count_async(pid)
 
     if avail_stocks or sold_count:
         stock_badge = f"📦 {len(avail_stocks)} unit ready ({sold_count} terjual)"
@@ -1350,13 +1385,13 @@ async def _handle_admin_stock_item_add_start(
     if user is None or not _is_admin(user.id):
         return
 
-    product = db.get_product(product_id)
+    product = await db.get_product_async(product_id)
     if not product:
         await _safe_edit_or_send_text(update, context, text="❌ Produk tidak ditemukan.")
         return
 
     context.user_data["admin_state"] = f"ADD_STOCK_ITEM_{product_id}"
-    db.set_admin_state(user.id, f"ADD_STOCK_ITEM_{product_id}")
+    await db.set_admin_state_async(user.id, f"ADD_STOCK_ITEM_{product_id}")
 
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("❌ Batal", callback_data=f"admin_cancel:stk_list:{product_id}")]
@@ -1383,7 +1418,7 @@ async def _show_admin_stock_items_list(
     if user is None or not _is_admin(user.id):
         return
 
-    product = db.get_product(product_id)
+    product = await db.get_product_async(product_id)
     if not product:
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("📦 Panel Kelola Stok", callback_data="admin:stock")],
@@ -1392,7 +1427,7 @@ async def _show_admin_stock_items_list(
         await _safe_edit_or_send_text(update, context, text="❌ Produk tidak ditemukan.", reply_markup=keyboard)
         return
 
-    items = db.get_available_stock_items(product_id)
+    items = await db.get_available_stock_items_async(product_id)
 
     text = (
         f"📋 <b>Daftar Stok Akun Ready: {product['name']}</b>\n\n"
@@ -1433,7 +1468,7 @@ async def _show_admin_stock_item_detail(
     if user is None or not _is_admin(user.id):
         return
 
-    item = db.get_stock_item(stock_id)
+    item = await db.get_stock_item_async(stock_id)
     if not item:
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("📦 Panel Kelola Stok", callback_data="admin:stock")],
@@ -1477,13 +1512,13 @@ async def _handle_admin_stock_item_edit_start(
     if user is None or not _is_admin(user.id):
         return
 
-    item = db.get_stock_item(stock_id)
+    item = await db.get_stock_item_async(stock_id)
     if not item:
         await _safe_edit_or_send_text(update, context, text="❌ Stok tidak ditemukan.")
         return
 
     context.user_data["admin_state"] = f"EDIT_STOCK_ITEM_{stock_id}"
-    db.set_admin_state(user.id, f"EDIT_STOCK_ITEM_{stock_id}")
+    await db.set_admin_state_async(user.id, f"EDIT_STOCK_ITEM_{stock_id}")
 
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("❌ Batal", callback_data=f"admin_cancel:stk_view:{stock_id}")]
@@ -1508,13 +1543,13 @@ async def _handle_admin_stock_item_delete(
     if user is None or not _is_admin(user.id):
         return
 
-    item = db.get_stock_item(stock_id)
+    item = await db.get_stock_item_async(stock_id)
     if not item:
         await update.callback_query.answer("❌ Stok tidak ditemukan.", show_alert=True)
         return
 
     pid = item["product_id"]
-    db.delete_stock_item(stock_id)
+    await db.delete_stock_item_async(stock_id)
     await update.callback_query.answer("🗑️ Stok akun berhasil dihapus!")
     await _show_admin_stock_items_list(update, context, product_id=pid)
 
@@ -1529,12 +1564,12 @@ async def _show_admin_product_detail(
     if user is None or not _is_admin(user.id):
         return
 
-    product = db.get_product(product_id)
+    product = await db.get_product_async(product_id)
     if product is None:
         await _safe_edit_or_send_text(update, context, text="❌ Produk tidak ditemukan.")
         return
 
-    text, keyboard = _build_admin_product_detail_content(product, feedback_msg)
+    text, keyboard = await _build_admin_product_detail_content(product, feedback_msg)
     await _safe_edit_or_send_text(update, context, text=text, reply_markup=keyboard)
 
 
@@ -1544,12 +1579,12 @@ async def _show_admin_product_detail_msg(
     product_id: int,
     feedback_msg: str | None = None,
 ) -> None:
-    product = db.get_product(product_id)
+    product = await db.get_product_async(product_id)
     if product is None:
         await update.message.reply_text("❌ Produk tidak ditemukan.")
         return
 
-    text, keyboard = _build_admin_product_detail_content(product, feedback_msg)
+    text, keyboard = await _build_admin_product_detail_content(product, feedback_msg)
     await update.message.reply_text(
         text, reply_markup=keyboard, parse_mode=ParseMode.HTML
     )
@@ -1563,9 +1598,9 @@ async def _handle_admin_broadcast_start(update: Update, context: ContextTypes.DE
         return
 
     context.user_data["admin_state"] = "BROADCAST_INPUT"
-    db.set_admin_state(user.id, "BROADCAST_INPUT", {})
+    await db.set_admin_state_async(user.id, "BROADCAST_INPUT", {})
 
-    user_count = db.get_user_count()
+    user_count = await db.get_user_count_async()
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("❌ Batal", callback_data="admin_cancel:stock:0")]
     ])
@@ -1589,7 +1624,7 @@ async def _handle_admin_broadcast_send(update: Update, context: ContextTypes.DEF
 
     bcast_text = context.user_data.get("broadcast_text", "")
     if not bcast_text:
-        state, state_data = db.get_admin_state(user.id)
+        state, state_data = await db.get_admin_state_async(user.id)
         if state_data:
             bcast_text = state_data.get("broadcast_text", "")
 
@@ -1599,9 +1634,9 @@ async def _handle_admin_broadcast_send(update: Update, context: ContextTypes.DEF
 
     context.user_data.pop("admin_state", None)
     context.user_data.pop("broadcast_text", None)
-    db.clear_admin_state(user.id)
+    await db.clear_admin_state_async(user.id)
 
-    all_users = db.get_all_users()
+    all_users = await db.get_all_users_async()
     total_users = len(all_users)
 
     await _safe_edit_or_send_text(
@@ -1665,7 +1700,7 @@ async def _handle_admin_add_start(update: Update, context: ContextTypes.DEFAULT_
 
     context.user_data["admin_state"] = "ADD_NAME"
     context.user_data["new_product"] = {}
-    db.set_admin_state(user.id, "ADD_NAME", {})
+    await db.set_admin_state_async(user.id, "ADD_NAME", {})
 
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("❌ Batal", callback_data="admin_cancel:stock:0")]
@@ -1694,7 +1729,7 @@ async def _handle_admin_add_skip_desc(update: Update, context: ContextTypes.DEFA
     context.user_data["new_product"]["desc"] = ""
     context.user_data["admin_state"] = "ADD_PRICE"
     if user:
-        db.set_admin_state(user.id, "ADD_PRICE", context.user_data["new_product"])
+        await db.set_admin_state_async(user.id, "ADD_PRICE", context.user_data["new_product"])
 
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("❌ Batal", callback_data="admin_cancel:stock:0")]
@@ -1722,7 +1757,7 @@ async def _handle_admin_add_unlim_stock(update: Update, context: ContextTypes.DE
 
     context.user_data["admin_state"] = "ADD_UNLIM_DELIVERY"
     if user:
-        db.set_admin_state(user.id, "ADD_UNLIM_DELIVERY", context.user_data["new_product"])
+        await db.set_admin_state_async(user.id, "ADD_UNLIM_DELIVERY", context.user_data["new_product"])
 
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("❌ Batal", callback_data="admin_cancel:stock:0")]
@@ -1747,7 +1782,7 @@ async def _handle_admin_edit_start(
     if user is None or not _is_admin(user.id):
         return
 
-    product = db.get_product(product_id)
+    product = await db.get_product_async(product_id)
     if not product:
         await _safe_edit_or_send_text(update, context, text="❌ Produk tidak ditemukan.")
         return
@@ -1759,7 +1794,7 @@ async def _handle_admin_edit_start(
     match field:
         case "name":
             context.user_data["admin_state"] = f"EDIT_NAME_{product_id}"
-            db.set_admin_state(user.id, f"EDIT_NAME_{product_id}")
+            await db.set_admin_state_async(user.id, f"EDIT_NAME_{product_id}")
             await _safe_edit_or_send_text(
                 update, context,
                 text=(
@@ -1771,7 +1806,7 @@ async def _handle_admin_edit_start(
             )
         case "desc":
             context.user_data["admin_state"] = f"EDIT_DESC_{product_id}"
-            db.set_admin_state(user.id, f"EDIT_DESC_{product_id}")
+            await db.set_admin_state_async(user.id, f"EDIT_DESC_{product_id}")
             await _safe_edit_or_send_text(
                 update, context,
                 text=(
@@ -1783,7 +1818,7 @@ async def _handle_admin_edit_start(
             )
         case "price":
             context.user_data["admin_state"] = f"EDIT_PRICE_{product_id}"
-            db.set_admin_state(user.id, f"EDIT_PRICE_{product_id}")
+            await db.set_admin_state_async(user.id, f"EDIT_PRICE_{product_id}")
             await _safe_edit_or_send_text(
                 update, context,
                 text=(
@@ -1795,7 +1830,7 @@ async def _handle_admin_edit_start(
             )
         case "stock_num":
             context.user_data["admin_state"] = f"EDIT_STOCK_NUM_{product_id}"
-            db.set_admin_state(user.id, f"EDIT_STOCK_NUM_{product_id}")
+            await db.set_admin_state_async(user.id, f"EDIT_STOCK_NUM_{product_id}")
             stock_badge = "♾️ Unlimited" if product["stock"] == -1 else f"{product['stock']} unit"
             await _safe_edit_or_send_text(
                 update, context,
@@ -1808,7 +1843,7 @@ async def _handle_admin_edit_start(
             )
         case "delivery":
             context.user_data["admin_state"] = f"EDIT_DELIVERY_{product_id}"
-            db.set_admin_state(user.id, f"EDIT_DELIVERY_{product_id}")
+            await db.set_admin_state_async(user.id, f"EDIT_DELIVERY_{product_id}")
             deliv_curr = product["delivery_content"] if ("delivery_content" in product.keys() and product["delivery_content"]) else "<i>(Belum diatur)</i>"
             await _safe_edit_or_send_text(
                 update, context,
@@ -1831,7 +1866,7 @@ async def _handle_admin_delete_ask(
     if user is None or not _is_admin(user.id):
         return
 
-    product = db.get_product(product_id)
+    product = await db.get_product_async(product_id)
     if not product:
         await _safe_edit_or_send_text(update, context, text="❌ Produk tidak ditemukan.")
         return
@@ -1860,10 +1895,10 @@ async def _handle_admin_delete_do(
     if user is None or not _is_admin(user.id):
         return
 
-    product = db.get_product(product_id)
+    product = await db.get_product_async(product_id)
     prod_name = product["name"] if product else "Produk"
 
-    db.delete_product(product_id)
+    await db.delete_product_async(product_id)
     await update.callback_query.answer("🗑️ Produk berhasil dihapus!", show_alert=False)
     await _show_admin_stock_list(update, context, edit=True)
 
@@ -1891,19 +1926,19 @@ async def _handle_admin_stock_action(
     feedback = ""
     match action:
         case "add":
-            new_val = db.adjust_product_stock(product_id, val)
+            new_val = await db.adjust_product_stock_async(product_id, val)
             feedback = f"✅ Ditambahkan <b>+{val}</b>. Stok sekarang: <b>{new_val}</b>"
             await update.callback_query.answer(f"Stok ditambah +{val}!")
         case "sub":
-            new_val = db.adjust_product_stock(product_id, -val)
+            new_val = await db.adjust_product_stock_async(product_id, -val)
             feedback = f"🔻 Dikurangi <b>-{val}</b>. Stok sekarang: <b>{new_val}</b>"
             await update.callback_query.answer(f"Stok dikurangi -{val}!")
         case "zero":
-            db.update_product_stock(product_id, 0)
+            await db.update_product_stock_async(product_id, 0)
             feedback = "🗑️ Stok berhasil <b>dikosongkan (0)</b>."
             await update.callback_query.answer("Stok dikosongkan (0)!")
         case "unlim":
-            db.update_product_stock(product_id, -1)
+            await db.update_product_stock_async(product_id, -1)
             feedback = "♾️ Stok diubah menjadi <b>Unlimited</b>."
             await update.callback_query.answer("Stok diubah ke Unlimited!")
 
@@ -1932,7 +1967,7 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     user_state = context.user_data.get("user_state", "")
     if user_state.startswith("BUY_QTY_"):
         pid = int(user_state.replace("BUY_QTY_", ""))
-        product = db.get_product(pid)
+        product = await db.get_product_async(pid)
         if not product:
             await update.message.reply_text("❌ Produk tidak ditemukan.")
             return
@@ -1969,7 +2004,7 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         state = context.user_data.get("admin_state", "")
         data = context.user_data.get("new_product", {})
         if not state:
-            state, db_data = db.get_admin_state(user.id)
+            state, db_data = await db.get_admin_state_async(user.id)
             if db_data and not data:
                 context.user_data["new_product"] = db_data
                 data = db_data
@@ -1994,7 +2029,7 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             index_map = context.user_data.get("product_index_map") or {}
             prod_id = index_map.get(idx)
             if prod_id is None:
-                all_prods = db.get_all_products()
+                all_prods = await db.get_all_products_async()
                 if 1 <= idx <= len(all_prods):
                     prod_id = all_prods[idx - 1]["id"]
 
@@ -2023,7 +2058,7 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if state == "ADD_NAME":
         context.user_data["new_product"] = {"name": text}
         context.user_data["admin_state"] = "ADD_DESC"
-        db.set_admin_state(user.id, "ADD_DESC", context.user_data["new_product"])
+        await db.set_admin_state_async(user.id, "ADD_DESC", context.user_data["new_product"])
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("⏩ Lewati Deskripsi", callback_data="admin_add:skip_desc")],
             [InlineKeyboardButton("❌ Batal", callback_data="admin_cancel:stock:0")],
@@ -2041,7 +2076,7 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if state == "ADD_DESC":
         context.user_data["new_product"]["desc"] = text
         context.user_data["admin_state"] = "ADD_PRICE"
-        db.set_admin_state(user.id, "ADD_PRICE", context.user_data["new_product"])
+        await db.set_admin_state_async(user.id, "ADD_PRICE", context.user_data["new_product"])
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("❌ Batal", callback_data="admin_cancel:stock:0")],
         ])
@@ -2071,7 +2106,7 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             return
         context.user_data["new_product"]["price"] = price
         context.user_data["admin_state"] = "ADD_STOCK"
-        db.set_admin_state(user.id, "ADD_STOCK", context.user_data["new_product"])
+        await db.set_admin_state_async(user.id, "ADD_STOCK", context.user_data["new_product"])
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("♾️ Set Pesan Tetap (Unlimited)", callback_data="admin_add:unlim_stock")],
             [InlineKeyboardButton("❌ Batal", callback_data="admin_cancel:stock:0")],
@@ -2110,12 +2145,12 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             )
             return
 
-        prod_id = db.add_product(name=name, description=desc, price=price, stock=0)
-        added_cnt = db.add_stock_items(prod_id, clean_items)
+        prod_id = await db.add_product_async(name=name, description=desc, price=price, stock=0)
+        added_cnt = await db.add_stock_items_async(prod_id, clean_items)
 
         context.user_data.pop("admin_state", None)
         context.user_data.pop("new_product", None)
-        db.clear_admin_state(user.id)
+        await db.clear_admin_state_async(user.id)
 
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("⚙️ Kelola Produk Ini", callback_data=f"admin_prod:{prod_id}")],
@@ -2141,10 +2176,10 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         desc = new_prod.get("desc", "")
         price = new_prod.get("price", 0)
 
-        prod_id = db.add_product(name=name, description=desc, price=price, stock=-1, delivery_content=text)
+        prod_id = await db.add_product_async(name=name, description=desc, price=price, stock=-1, delivery_content=text)
         context.user_data.pop("admin_state", None)
         context.user_data.pop("new_product", None)
-        db.clear_admin_state(user.id)
+        await db.clear_admin_state_async(user.id)
 
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("⚙️ Kelola Produk Ini", callback_data=f"admin_prod:{prod_id}")],
@@ -2166,9 +2201,9 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     # 5. Edit Nama Produk
     if state.startswith("EDIT_NAME_"):
         pid = int(state.replace("EDIT_NAME_", ""))
-        db.update_product_name(pid, text)
+        await db.update_product_name_async(pid, text)
         context.user_data.pop("admin_state", None)
-        db.clear_admin_state(user.id)
+        await db.clear_admin_state_async(user.id)
         await _show_admin_product_detail_msg(
             update, context, pid, feedback_msg=f"✅ Nama produk berhasil diubah menjadi: <b>{text}</b>"
         )
@@ -2177,9 +2212,9 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     # 6. Edit Deskripsi Produk
     if state.startswith("EDIT_DESC_"):
         pid = int(state.replace("EDIT_DESC_", ""))
-        db.update_product_description(pid, text)
+        await db.update_product_description_async(pid, text)
         context.user_data.pop("admin_state", None)
-        db.clear_admin_state(user.id)
+        await db.clear_admin_state_async(user.id)
         await _show_admin_product_detail_msg(
             update, context, pid, feedback_msg="✅ Deskripsi produk berhasil diperbarui!"
         )
@@ -2202,9 +2237,9 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 parse_mode=ParseMode.HTML,
             )
             return
-        db.update_product_price(pid, price)
+        await db.update_product_price_async(pid, price)
         context.user_data.pop("admin_state", None)
-        db.clear_admin_state(user.id)
+        await db.clear_admin_state_async(user.id)
         await _show_admin_product_detail_msg(
             update, context, pid, feedback_msg=f"✅ Harga produk berhasil diubah menjadi: <b>{_fmt_rupiah(price)}</b>"
         )
@@ -2213,10 +2248,10 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     # 8. Edit Stok Akun Tertentu (Pool Item)
     if state.startswith("EDIT_STOCK_ITEM_"):
         sid = int(state.replace("EDIT_STOCK_ITEM_", ""))
-        db.update_stock_item_content(sid, text)
+        await db.update_stock_item_content_async(sid, text)
         context.user_data.pop("admin_state", None)
-        db.clear_admin_state(user.id)
-        item = db.get_stock_item(sid)
+        await db.clear_admin_state_async(user.id)
+        item = await db.get_stock_item_async(sid)
         if item:
             status_str = "✅ Ready (Belum Terjual)" if item["is_used"] == 0 else f"🔴 Terjual (Order #{item['order_id']})"
             msg_text = (
@@ -2257,9 +2292,9 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         else:
             digits = re.sub(r"[^0-9]", "", text)
             stock = int(digits) if digits else 0
-        db.update_product_stock(pid, stock)
+        await db.update_product_stock_async(pid, stock)
         context.user_data.pop("admin_state", None)
-        db.clear_admin_state(user.id)
+        await db.clear_admin_state_async(user.id)
         stock_badge = "♾️ Unlimited" if stock == -1 else f"{stock} unit"
         await _show_admin_product_detail_msg(
             update, context, pid, feedback_msg=f"✅ Stok produk berhasil diubah menjadi: <b>{stock_badge}</b>"
@@ -2269,9 +2304,9 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     # 10. Edit Pesan Pengiriman / Info Akun Default Setelah Bayar
     if state.startswith("EDIT_DELIVERY_"):
         pid = int(state.replace("EDIT_DELIVERY_", ""))
-        db.update_product_delivery_content(pid, text)
+        await db.update_product_delivery_content_async(pid, text)
         context.user_data.pop("admin_state", None)
-        db.clear_admin_state(user.id)
+        await db.clear_admin_state_async(user.id)
         await _show_admin_product_detail_msg(
             update, context, pid, feedback_msg="✅ Pesan default setelah bayar (info akun) berhasil disimpan!"
         )
@@ -2290,9 +2325,9 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             await update.message.reply_text("❌ Info akun tidak boleh kosong. Silakan kirimkan info akun atau klik Batal.")
             return
 
-        added_cnt = db.add_stock_items(pid, raw_items)
+        added_cnt = await db.add_stock_items_async(pid, raw_items)
         context.user_data.pop("admin_state", None)
-        db.clear_admin_state(user.id)
+        await db.clear_admin_state_async(user.id)
         await _show_admin_product_detail_msg(
             update, context, pid, feedback_msg=f"🎉 Berhasil menambahkan <b>+{added_cnt}</b> stok akun ke pool!"
         )
@@ -2300,7 +2335,7 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     # 12. Input Pesan Broadcast ke Semua Pengguna
     if state == "BROADCAST_INPUT":
-        user_count = db.get_user_count()
+        user_count = await db.get_user_count_async()
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("🚀 Ya, Kirim Broadcast", callback_data="admin_bcast:send")],
             [InlineKeyboardButton("❌ Batal", callback_data="admin_cancel:stock:0")],
@@ -2321,7 +2356,7 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             )
             context.user_data["broadcast_text"] = text
             context.user_data["admin_state"] = "BROADCAST_CONFIRM"
-            db.set_admin_state(user.id, "BROADCAST_CONFIRM", {"broadcast_text": text})
+            await db.set_admin_state_async(user.id, "BROADCAST_CONFIRM", {"broadcast_text": text})
         except Exception as e:
             await update.message.reply_text(
                 f"❌ <b>Format HTML pesan tidak valid!</b>\n\n"
@@ -2352,7 +2387,7 @@ async def _cleanup_catalog_messages(update: Update, context: ContextTypes.DEFAUL
 async def _show_product_list(
     update: Update, context: ContextTypes.DEFAULT_TYPE, edit: bool = False, force_new: bool = False
 ) -> None:
-    products = db.get_all_products()
+    products = await db.get_all_products_async()
     chat_id = update.effective_chat.id
     query = update.callback_query
 
@@ -2430,7 +2465,7 @@ async def _show_product_list(
 async def _show_product_detail(
     update: Update, context: ContextTypes.DEFAULT_TYPE, product_id: int
 ) -> None:
-    product = db.get_product(product_id)
+    product = await db.get_product_async(product_id)
     chat_id = update.effective_chat.id
     query = update.callback_query
 
@@ -2494,7 +2529,7 @@ async def _process_purchase(
     user  = update.effective_user
 
     # Cek produk
-    product = db.get_product(product_id)
+    product = await db.get_product_async(product_id)
     if product is None:
         await _safe_edit_or_send_text(update, context, text="❌ Produk tidak ditemukan.")
         return
@@ -2511,7 +2546,7 @@ async def _process_purchase(
         return
 
     # BUG-09/13: Validasi bahwa produk punya sesuatu untuk dikirim ke pembeli
-    avail_items = db.get_available_stock_items(product_id)
+    avail_items = await db.get_available_stock_items_async(product_id)
     has_delivery = bool("delivery_content" in product.keys() and product["delivery_content"] and product["delivery_content"].strip())
     if not avail_items and not has_delivery and product["stock"] != -1:
         await _safe_edit_or_send_text(
@@ -2521,12 +2556,12 @@ async def _process_purchase(
         return
 
     # Pastikan user ada di database
-    db.upsert_user(telegram_id=user.id, username=user.username, full_name=user.full_name)
-    user_db_id = db.get_user_db_id(user.id)
+    await db.upsert_user_async(telegram_id=user.id, username=user.username, full_name=user.full_name)
+    user_db_id = await db.get_user_db_id_async(user.id)
 
     # BUG-18: Rate limit — maksimal 3 order PENDING per user
     MAX_PENDING = 3
-    pending_count = db.get_user_pending_order_count(user_db_id)
+    pending_count = await db.get_user_pending_order_count_async(user_db_id)
     if pending_count >= MAX_PENDING:
         await _safe_edit_or_send_text(
             update, context,
@@ -2547,7 +2582,7 @@ async def _process_purchase(
     order_ref = _make_order_ref()
 
     # Simpan order ke database (status PENDING)
-    order_id = db.create_order(
+    order_id = await db.create_order_async(
         order_ref=order_ref,
         user_id=user_db_id,
         product_id=product_id,
@@ -2556,9 +2591,9 @@ async def _process_purchase(
     )
 
     # 🔒 RESERVASI STOK INSTAN: Kunci `qty` unit stok agar tidak bisa dibeli user lain
-    reserved = db.reserve_stock_for_order(product_id=product_id, order_id=order_id, qty=qty)
+    reserved = await db.reserve_stock_for_order_async(product_id=product_id, order_id=order_id, qty=qty)
     if not reserved:
-        db.update_order_status(order_ref, "CANCELLED")
+        await db.update_order_status_async(order_ref, "CANCELLED")
         await _safe_edit_or_send_text(
             update, context,
             text="😔 Maaf, stok produk tidak mencukupi untuk jumlah yang diminta karena baru saja diambil pembeli lain."
@@ -2572,8 +2607,8 @@ async def _process_purchase(
     )
 
     if not result.success:
-        db.update_order_status(order_ref, "FAILED")
-        db.release_order_stock(order_ref)  # 🔓 Lepaskan stok kembali jika API gagal
+        await db.update_order_status_async(order_ref, "FAILED")
+        await db.release_order_stock_async(order_ref)  # 🔓 Lepaskan stok kembali jika API gagal
         await _safe_edit_or_send_text(
             update,
             context,
@@ -2587,7 +2622,7 @@ async def _process_purchase(
         return
 
     # Simpan data PayKita ke database
-    db.update_order_paykita(
+    await db.update_order_paykita_async(
         order_ref=order_ref,
         paykita_id=result.paykita_id,
         final_amount=result.final_amount,
@@ -2620,7 +2655,7 @@ async def _process_purchase(
         [InlineKeyboardButton("🏠 Menu Utama", callback_data="menu:main")],
     ]
 
-    # Kirim foto QRIS langsung ke chat
+    # Kirim foto QRIS langsung ke chat (status pembayaran dipantau oleh centralized payment sweeper)
     if result.qris_data:
         try:
             if query and query.message:
@@ -2635,8 +2670,7 @@ async def _process_purchase(
             parse_mode=ParseMode.HTML,
         )
         if msg:
-            db.update_order_telegram_msg(order_ref, msg.chat_id, msg.message_id)
-            context.application.create_task(_auto_check_payment(order_ref, msg.chat_id, msg.message_id))
+            await db.update_order_telegram_msg_async(order_ref, msg.chat_id, msg.message_id)
     else:
         await _safe_edit_or_send_text(
             update,
@@ -2652,123 +2686,179 @@ async def _process_purchase(
     log_order(f"Order Dibuat: {order_ref} | {product['name']} (x{qty}) | {amount_text} oleh {_user_tag(user)}")
 
 
-async def _auto_check_payment(order_ref: str, chat_id: int, message_id: int) -> None:
-    """
-    Background polling worker yang mengecek pembayaran ke PayKita secara otomatis tiap 3-4 detik.
-    Begitu terdeteksi PAID:
-    1. Eksekusi fulfillment (klaim stok akun unik dari pool).
-    2. Hapus foto QRIS (agar QRIS hilang bersih dari chat).
-    3. Kirim pesan teks invoice & akun baru yang rapi.
-    4. Otomatis PIN pesan teks invoice tersebut di chat pembeli!
-    """
-    # Hitung waktu kadaluarsa aktual berdasarkan created_at di database
-    order_init = db.get_order_by_ref(order_ref)
-    elapsed = 0
-    if order_init and order_init["created_at"]:
+async def _send_paid_receipt_to_user(
+    bot_instance: Bot | None,
+    order_ref: str,
+    order: Any,
+    delivery_text: str,
+    chat_id: int | None,
+    message_id: int | None,
+) -> None:
+    """Hapus pesan QRIS lama, kirim struk & detail akun dengan efek celebration, lalu pin pesan."""
+    if not order:
+        return
+    if bot_instance is None:
+        bot_instance = await _get_bot()
+
+    target_chat_id = chat_id
+    if not target_chat_id:
+        target_chat_id = await db.get_user_telegram_id_async(order["user_id"])
+    if not target_chat_id:
+        logger.warning("_send_paid_receipt_to_user: chat_id tidak ditemukan untuk order %s", order_ref)
+        return
+
+    produk_obj = await db.get_product_async(order["product_id"], include_inactive=True)
+    produk_nama = produk_obj["name"] if produk_obj else "–"
+    prod_nama_esc = html.escape(produk_nama)
+
+    log_payment(
+        f"✅ {order_ref} PAID / LUNAS ({_fmt_rupiah(order['final_amount'] or order['base_amount'])}) | Produk: {produk_nama}"
+    )
+
+    text = (
+        f"🎉 <b>Pembayaran Berhasil!</b>\n\n"
+        f"🆔 <b>Order ID:</b> <code>{order['order_ref']}</code>\n"
+        f"📦 <b>Produk:</b> {prod_nama_esc}\n"
+        f"💰 <b>Total:</b> {_fmt_rupiah(order['final_amount'] or order['base_amount'])}\n"
+        f"📅 <b>Waktu:</b> {order['created_at'][:19]}\n\n"
+        f"📬 <b>Detail Akun / Lisensi:</b>\n"
+        f"{delivery_text or 'Pesanan Anda telah berhasil diproses.'}\n\n"
+        f"<i>Terima kasih telah berbelanja di Sonel Store!</i>"
+    )
+    buttons = [
+        [InlineKeyboardButton("🛍️ Beli Produk Lain", callback_data="menu:products:new")],
+        [InlineKeyboardButton("🏠 Menu Utama", callback_data="menu:main:new")],
+    ]
+
+    if message_id:
         try:
-            created_dt = datetime.fromisoformat(order_init["created_at"])
-            if created_dt.tzinfo is None:
-                created_dt = created_dt.replace(tzinfo=timezone.utc)
-            now_dt = datetime.now(timezone.utc)
-            elapsed = max(0, int((now_dt - created_dt).total_seconds()))
+            await bot_instance.delete_message(chat_id=target_chat_id, message_id=message_id)
         except Exception:
-            elapsed = 0
+            pass
+
+    new_msg = await _send_with_effect(
+        bot_instance,
+        chat_id=target_chat_id,
+        text=text,
+        reply_markup=InlineKeyboardMarkup(buttons),
+        effect_id=EFFECT_PARTY,
+    )
+
+    if new_msg:
+        await db.update_order_telegram_msg_async(order_ref, new_msg.chat_id, new_msg.message_id)
+        try:
+            await bot_instance.pin_chat_message(
+                chat_id=new_msg.chat_id,
+                message_id=new_msg.message_id,
+                disable_notification=False,
+            )
+            logger.info("Order %s berhasil di-pin di chat %s", order_ref, new_msg.chat_id)
+        except Exception as e:
+            logger.warning("Gagal pin pesan order %s: %s", order_ref, e)
+
+
+def _order_elapsed_seconds(order: Any) -> int:
+    """Hitung umur order dalam detik sejak created_at (UTC)."""
+    created_at = order["created_at"] if order and "created_at" in order.keys() else None
+    if not created_at:
+        return 0
+    try:
+        created_dt = datetime.fromisoformat(str(created_at))
+        if created_dt.tzinfo is None:
+            created_dt = created_dt.replace(tzinfo=timezone.utc)
+        now_dt = datetime.now(timezone.utc)
+        return max(0, int((now_dt - created_dt).total_seconds()))
+    except Exception:
+        return 0
+
+
+async def _sweep_single_pending_order(
+    order: Any,
+    semaphore: asyncio.Semaphore,
+    max_seconds: int,
+) -> None:
+    """Periksa satu order PENDING: expire jika kadaluarsa, atau cek PayKita jika masih aktif."""
+    order_ref = order["order_ref"]
+    elapsed = _order_elapsed_seconds(order)
+
+    if elapsed >= max_seconds:
+        fresh = await db.get_order_by_ref_async(order_ref)
+        if fresh and fresh["status"] == "PENDING":
+            await db.update_order_status_async(order_ref, "EXPIRED")
+            await db.release_order_stock_async(order_ref)
+        return
+
+    paykita_id = order["paykita_id"] if "paykita_id" in order.keys() else None
+    if not paykita_id:
+        return
+
+    async with semaphore:
+        try:
+            pk_data = await paykita.get_order_status(paykita_id)
+        except Exception:
+            logger.exception("Error sweep status PayKita ref=%s", order_ref)
+            return
+
+    if not pk_data:
+        return
+
+    pk_status = str(pk_data.get("status", "")).upper()
+    if pk_status == "PAID":
+        delivery_text = await execute_order_fulfillment(order_ref, order, send_notification=False)
+        fresh_order = await db.get_order_by_ref_async(order_ref)
+        bot_instance = _app.bot if _app is not None else None
+        chat_id = order["chat_id"] if "chat_id" in order.keys() else None
+        message_id = order["message_id"] if "message_id" in order.keys() else None
+        await _send_paid_receipt_to_user(
+            bot_instance,
+            order_ref,
+            fresh_order or order,
+            delivery_text,
+            chat_id,
+            message_id,
+        )
+    elif pk_status in ("EXPIRED", "FAILED", "CANCELLED"):
+        await db.update_order_status_async(order_ref, pk_status)
+        await db.release_order_stock_async(order_ref)
+
+
+async def _sweep_pending_orders_once() -> None:
+    """Jalankan satu siklus pemeriksaan untuk seluruh order PENDING."""
+    pending_orders = await db.get_pending_orders_for_sweep_async()
+    if not pending_orders:
+        return
 
     max_seconds = config.ORDER_EXPIRY_MINUTES * 60
-    while elapsed < max_seconds:
-        # Adaptive interval: 2s untuk 3 menit pertama, 4s untuk 7 menit berikutnya, lalu 8s
-        if elapsed < 180:
-            delay = 2
-        elif elapsed < 600:
-            delay = 4
-        else:
-            delay = 8
+    semaphore = asyncio.Semaphore(_SWEEPER_CONCURRENCY)
+    await asyncio.gather(
+        *(_sweep_single_pending_order(order, semaphore, max_seconds) for order in pending_orders),
+        return_exceptions=True,
+    )
 
-        await asyncio.sleep(delay)
-        elapsed += delay
 
-        order = db.get_order_by_ref(order_ref)
-        if not order or order["status"] != "PENDING":
-            break
-
-        if not order["paykita_id"]:
-            continue
-
-        try:
-            pk_data = await paykita.get_order_status(order["paykita_id"])
-            if pk_data:
-                pk_status = str(pk_data.get("status", "")).upper()
-                if pk_status == "PAID":
-                    delivery_text = await execute_order_fulfillment(order_ref, order, send_notification=False)
-                    order = db.get_order_by_ref(order_ref)
-                    produk_obj = db.get_product(order["product_id"], include_inactive=True) if order else None
-                    produk_nama = produk_obj["name"] if produk_obj else "–"
-                    prod_nama_esc = html.escape(produk_nama)
-
-                    # Log pembayaran berhasil di terminal
-                    log_payment(f"✅ {order_ref} PAID / LUNAS ({_fmt_rupiah(order['final_amount'] or order['base_amount'])}) | Produk: {produk_nama}")
-
-                    text = (
-                        f"🎉 <b>Pembayaran Berhasil!</b>\n\n"
-                        f"🆔 <b>Order ID:</b> <code>{order['order_ref']}</code>\n"
-                        f"📦 <b>Produk:</b> {prod_nama_esc}\n"
-                        f"💰 <b>Total:</b> {_fmt_rupiah(order['final_amount'] or order['base_amount'])}\n"
-                        f"📅 <b>Waktu:</b> {order['created_at'][:19]}\n\n"
-                        f"📬 <b>Detail Akun / Lisensi:</b>\n"
-                        f"{delivery_text or 'Pesanan Anda telah berhasil diproses.'}\n\n"
-                        f"<i>Terima kasih telah berbelanja di Sonel Store!</i>"
-                    )
-                    buttons = [
-                        [InlineKeyboardButton("🛍️ Beli Produk Lain", callback_data="menu:products:new")],
-                        [InlineKeyboardButton("🏠 Menu Utama", callback_data="menu:main:new")],
-                    ]
-
-                    if _app is None:
-                        logger.warning("_auto_check_payment: _app belum diinisialisasi, skip notifikasi.")
-                        break
-                    bot_instance = _app.bot
-
-                    # Hapus foto QRIS agar tidak menutupi chat
-                    try:
-                        await bot_instance.delete_message(chat_id=chat_id, message_id=message_id)
-                    except Exception:
-                        pass
-
-                    # Kirim pesan teks invoice & akun baru dengan Efek Partikel Celebration (Telegram Message Effect)
-                    new_msg = await _send_with_effect(
-                        bot_instance,
-                        chat_id=chat_id,
-                        text=text,
-                        reply_markup=InlineKeyboardMarkup(buttons),
-                        effect_id=EFFECT_PARTY,
-                    )
-
-                    # Simpan pesan baru & otomatis PIN di chat
-                    if new_msg:
-                        db.update_order_telegram_msg(order_ref, new_msg.chat_id, new_msg.message_id)
-                        try:
-                            await bot_instance.pin_chat_message(
-                                chat_id=chat_id,
-                                message_id=new_msg.message_id,
-                                disable_notification=False,
-                            )
-                            logger.info("Order %s berhasil di-pin di chat %s", order_ref, chat_id)
-                        except Exception as e:
-                            logger.warning("Gagal pin pesan order %s: %s", order_ref, e)
-
+async def _payment_sweeper_loop(stop_event: asyncio.Event | None = None) -> None:
+    """Loop terpusat untuk memeriksa status pembayaran order PENDING secara berkala."""
+    logger.info("Centralized payment sweeper dimulai (interval=%ds).", _SWEEPER_INTERVAL_SECONDS)
+    try:
+        while True:
+            if stop_event is not None:
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=_SWEEPER_INTERVAL_SECONDS)
                     break
-                elif pk_status in ("EXPIRED", "FAILED", "CANCELLED"):
-                    db.update_order_status(order_ref, pk_status)
-                    db.release_order_stock(order_ref)
-                    break
-        except Exception:
-            logger.exception("Error auto check status ref=%s", order_ref)
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(_SWEEPER_INTERVAL_SECONDS)
 
-    # Jika loop polling selesai dan order masih PENDING (kadaluarsa), tandai EXPIRED dan kembalikan stok
-    final_check = db.get_order_by_ref(order_ref)
-    if final_check and final_check["status"] == "PENDING":
-        db.update_order_status(order_ref, "EXPIRED")
-        db.release_order_stock(order_ref)
+            try:
+                await _sweep_pending_orders_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Gagal menjalankan siklus _sweep_pending_orders_once")
+    except asyncio.CancelledError:
+        logger.info("Centralized payment sweeper dihentikan.")
+        raise
 
 
 async def execute_order_fulfillment(order_ref: str, order, send_notification: bool = False) -> str:
@@ -2782,7 +2872,7 @@ async def execute_order_fulfillment(order_ref: str, order, send_notification: bo
     return fulfillment yang sudah ada.
     """
     # Re-read fresh dari DB untuk menghindari stale data
-    fresh_order = db.get_order_by_ref(order_ref)
+    fresh_order = await db.get_order_by_ref_async(order_ref)
     if not fresh_order:
         return ""
 
@@ -2792,20 +2882,20 @@ async def execute_order_fulfillment(order_ref: str, order, send_notification: bo
         return (fresh_order["fulfillment"] or "") if "fulfillment" in fresh_order.keys() else ""
 
     # Atomic lock: PENDING → PROCESSING (hanya satu coroutine yang berhasil)
-    if not db.mark_order_processing_if_pending(order_ref):
+    if not await db.mark_order_processing_if_pending_async(order_ref):
         # Proses lain sudah mengklaim order ini
-        fresh_order = db.get_order_by_ref(order_ref)
+        fresh_order = await db.get_order_by_ref_async(order_ref)
         return (fresh_order["fulfillment"] or "") if (fresh_order and "fulfillment" in fresh_order.keys()) else ""
 
     # Re-read setelah mark (untuk mendapatkan data terbaru)
-    order = db.get_order_by_ref(order_ref) or order
+    order = await db.get_order_by_ref_async(order_ref) or order
 
-    product = db.get_product(order["product_id"], include_inactive=True)
+    product = await db.get_product_async(order["product_id"], include_inactive=True)
     product_name = product["name"] if product else "Produk"
     qty = order["qty"] if ("qty" in order.keys() and order["qty"]) else 1
 
     # Klaim akun unik dari pool stock (klaim sejumlah qty unit yang sudah di-reserve untuk order ini)
-    claimed_items = db.claim_reserved_stock_items(product_id=order["product_id"], order_id=order["id"], qty=qty)
+    claimed_items = await db.claim_reserved_stock_items_async(product_id=order["product_id"], order_id=order["id"], qty=qty)
     if claimed_items:
         if len(claimed_items) == 1:
             delivery = f"<code>{html.escape(claimed_items[0])}</code>"
@@ -2824,7 +2914,7 @@ async def execute_order_fulfillment(order_ref: str, order, send_notification: bo
         delivery = "⚠️ <i>Stok akun sedang kosong. Silakan hubungi admin toko dengan mengirimkan Order ID ini untuk klaim akun Anda.</i>"
 
     # BUG-02: Satu kali DB write untuk fulfillment + COMPLETED (bukan 3x update terpisah)
-    db.update_order_fulfillment(order_ref, delivery)
+    await db.update_order_fulfillment_async(order_ref, delivery)
 
     # 📢 Kirim invoice bukti pembelian ke channel @nelstores (hanya 1x per order berkat atomic DB lock)
     try:
@@ -2858,7 +2948,7 @@ async def _show_order_detail(
     order_ref: str,
     edit: bool = False,
 ) -> None:
-    order = db.get_order_by_ref(order_ref)
+    order = await db.get_order_by_ref_async(order_ref)
 
     if order is None:
         msg = f"❌ Order <code>{order_ref}</code> tidak ditemukan."
@@ -2874,20 +2964,20 @@ async def _show_order_detail(
                 pk_status = str(pk_data.get("status", "")).upper()
                 if pk_status == "PAID":
                     # BUG-12: Cek dulu apakah sudah COMPLETED sebelum fulfillment
-                    fresh = db.get_order_by_ref(order_ref)
+                    fresh = await db.get_order_by_ref_async(order_ref)
                     if fresh and fresh["status"] not in ("COMPLETED", "PROCESSING", "PAID"):
                         await execute_order_fulfillment(order_ref, fresh, send_notification=False)
-                    order = db.get_order_by_ref(order_ref)
+                    order = await db.get_order_by_ref_async(order_ref)
                     status_updated = True
                 elif pk_status in ("EXPIRED", "FAILED", "CANCELLED"):
-                    db.update_order_status(order_ref, pk_status)
-                    db.release_order_stock(order_ref)  # 🔓 Lepaskan stok kembali jika expired/failed/cancelled
-                    order = db.get_order_by_ref(order_ref)
+                    await db.update_order_status_async(order_ref, pk_status)
+                    await db.release_order_stock_async(order_ref)  # 🔓 Lepaskan stok kembali jika expired/failed/cancelled
+                    order = await db.get_order_by_ref_async(order_ref)
                     status_updated = True
         except Exception:
             logger.exception("Gagal sinkronisasi status live ke PayKita ref=%s", order_ref)
 
-    produk_obj = db.get_product(order["product_id"], include_inactive=True) if order else None
+    produk_obj = await db.get_product_async(order["product_id"], include_inactive=True) if order else None
     produk_nama = produk_obj["name"] if produk_obj else "–"
     prod_nama_esc = html.escape(produk_nama)
 
@@ -2951,7 +3041,7 @@ async def _show_order_detail(
                 effect_id=EFFECT_PARTY,
             )
             if new_msg:
-                db.update_order_telegram_msg(order_ref, new_msg.chat_id, new_msg.message_id)
+                await db.update_order_telegram_msg_async(order_ref, new_msg.chat_id, new_msg.message_id)
                 try:
                     await query.bot.pin_chat_message(
                         chat_id=query.message.chat_id,
@@ -3079,21 +3169,16 @@ async def send_payment_notification(user_db_id: int, order_ref: str, fulfillment
     Dipanggil dari webhook.py setelah PAID.
     """
     # Cari telegram_id dari database
-    from database import get_db
-    with get_db() as conn:
-        row = conn.execute(
-            "SELECT telegram_id FROM users WHERE id = ?", (user_db_id,)
-        ).fetchone()
+    telegram_id = await db.get_user_telegram_id_async(user_db_id)
 
-    if row is None:
+    if telegram_id is None:
         logger.warning("send_payment_notification: user_db_id=%s tidak ditemukan", user_db_id)
         return
 
-    telegram_id = row["telegram_id"]
     bot_instance = await _get_bot()
 
     try:
-        order = db.get_order_by_ref(order_ref)
+        order = await db.get_order_by_ref_async(order_ref)
         if order and order["chat_id"] and order["message_id"]:
             try:
                 await bot_instance.delete_message(
@@ -3115,7 +3200,7 @@ async def send_payment_notification(user_db_id: int, order_ref: str, fulfillment
             effect_id=EFFECT_PARTY,
         )
         if new_msg:
-            db.update_order_telegram_msg(order_ref, new_msg.chat_id, new_msg.message_id)
+            await db.update_order_telegram_msg_async(order_ref, new_msg.chat_id, new_msg.message_id)
             try:
                 await bot_instance.pin_chat_message(
                     chat_id=new_msg.chat_id,
@@ -3519,7 +3604,7 @@ async def _send_channel_invoice(order_ref: str, order) -> None:
     bot_instance = await _get_bot()
 
     try:
-        product = db.get_product(order["product_id"])
+        product = await db.get_product_async(order["product_id"], include_inactive=True)
         prod_name_raw = product["name"] if product else "Produk"
         prod_name_esc = html.escape(prod_name_raw)
         qty = order["qty"] if ("qty" in order.keys() and order["qty"]) else 1
@@ -3532,19 +3617,18 @@ async def _send_channel_invoice(order_ref: str, order) -> None:
 
         # Ambil data buyer dari DB
         buyer_text = "Pelanggan Setia"
-        with db.get_db() as conn:
-            user_row = conn.execute("SELECT full_name, username FROM users WHERE id = ?", (order["user_id"],)).fetchone()
-            if user_row:
-                if user_row["username"]:
-                    uname = user_row["username"]
-                    if len(uname) > 2:
-                        masked = uname[0] + "***" + uname[-1]
-                    else:
-                        masked = uname[0] + "***"
-                    buyer_text = f"@{masked}"
-                elif user_row["full_name"]:
-                    fname = user_row["full_name"]
-                    buyer_text = fname[:15]
+        user_row = await db.get_user_summary_async(order["user_id"])
+        if user_row:
+            if user_row["username"]:
+                uname = user_row["username"]
+                if len(uname) > 2:
+                    masked = uname[0] + "***" + uname[-1]
+                else:
+                    masked = uname[0] + "***"
+                buyer_text = f"@{masked}"
+            elif user_row["full_name"]:
+                fname = user_row["full_name"]
+                buyer_text = fname[:15]
 
         qty_str = f"{qty}" if qty > 1 else "1"
         buyer_esc = html.escape(buyer_text)
@@ -3597,7 +3681,11 @@ async def _send_channel_invoice(order_ref: str, order) -> None:
 # ══════════════════════════════════════════════════════════════════════════════
 
 async def post_init(application: Application) -> None:
-    """Daftarkan command ke BotFather dan aktifkan auto-check untuk order PENDING."""
+    """Inisialisasi async DB, daftarkan command ke BotFather, dan jalankan sweeper."""
+    global _payment_sweeper_task, _payment_sweeper_stop_event
+
+    await db.init_db_async()
+
     # BUG-08: Daftarkan command publik (tanpa /admin) untuk semua user
     public_commands = [
         BotCommand("start",    "Menu utama"),
@@ -3620,15 +3708,11 @@ async def post_init(application: Application) -> None:
     except Exception:
         logger.exception("Gagal mendaftarkan bot commands ke Telegram")
 
-    # Lanjutkan auto-check untuk pending orders jika bot sempat restart
-    try:
-        pending_list = db.get_pending_orders_with_msg()
-        for po in pending_list:
-            application.create_task(_auto_check_payment(po["order_ref"], po["chat_id"], po["message_id"]))
-        if pending_list:
-            logger.info("Auto-check pembayaran diaktifkan untuk %d order PENDING.", len(pending_list))
-    except Exception:
-        logger.exception("Gagal inisialisasi auto check pending orders")
+    # Jalankan centralized payment sweeper tunggal untuk memantau seluruh order PENDING
+    _payment_sweeper_stop_event = asyncio.Event()
+    _payment_sweeper_task = application.create_task(
+        _payment_sweeper_loop(_payment_sweeper_stop_event)
+    )
 
     # Jalankan embedded FastAPI webhook server di event loop yang sama
     _start_embedded_webhook(application)
@@ -3713,7 +3797,19 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
 
 
 async def post_shutdown(application: Application) -> None:
-    """Bersihkan resource koneksi eksternal saat bot shutdown."""
+    """Bersihkan resource koneksi eksternal dan sweeper saat bot shutdown."""
+    global _payment_sweeper_task, _payment_sweeper_stop_event
+    if _payment_sweeper_stop_event is not None:
+        _payment_sweeper_stop_event.set()
+    if _payment_sweeper_task is not None:
+        _payment_sweeper_task.cancel()
+        try:
+            await _payment_sweeper_task
+        except (asyncio.CancelledError, Exception):
+            pass
+    _payment_sweeper_task = None
+    _payment_sweeper_stop_event = None
+
     try:
         await _stop_embedded_webhook()
     except Exception:
@@ -3722,6 +3818,10 @@ async def post_shutdown(application: Application) -> None:
         await paykita.close_client()
     except Exception:
         logger.exception("Gagal menutup PayKita HTTP client saat shutdown")
+    try:
+        await db.close_db_async()
+    except Exception:
+        logger.exception("Gagal menutup async database saat shutdown")
 
 
 def create_application() -> Application:

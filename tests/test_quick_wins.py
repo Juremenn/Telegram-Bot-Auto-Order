@@ -91,7 +91,7 @@ class TestMenuPhotoCacheAndStartLatency(unittest.IsolatedAsyncioTestCase):
         context = SimpleNamespace(bot=bot_mock, user_data={})
 
         with (
-            patch.object(bot.db, "upsert_user"),
+            patch.object(bot.db, "upsert_user_async", AsyncMock()),
             patch.object(bot, "_clear_reply_keyboard", AsyncMock()),
             patch.object(bot, "_build_main_menu_keyboard", return_value=InlineKeyboardMarkup([])),
             patch.object(bot, "_build_main_menu_text", return_value="Menu"),
