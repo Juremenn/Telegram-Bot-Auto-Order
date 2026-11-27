@@ -14,6 +14,7 @@ import sys
 import os
 import io
 import asyncio
+import contextvars
 import threading
 import logging
 import uuid
@@ -192,10 +193,12 @@ async def _get_menu_photo_source_async() -> str | bytes | None:
     if _menu_photo_cache.get("mtime") == mtime and _menu_photo_cache.get("file_id"):
         return _menu_photo_cache["file_id"]
 
-    try:
-        cached = await db.get_media_cache_async(_MENU_CACHE_KEY)
-    except Exception:
-        cached = None
+    cached = None
+    if db._async_conn is not None:
+        try:
+            cached = await db.get_media_cache_async(_MENU_CACHE_KEY)
+        except Exception:
+            cached = None
 
     if cached and cached.get("mtime") == mtime and cached.get("file_id"):
         _menu_photo_cache["mtime"] = mtime
@@ -268,10 +271,11 @@ async def _send_menu_photo(
         new_file_id = sent.photo[-1].file_id
         _menu_photo_cache["file_id"] = new_file_id
         if new_file_id and (new_file_id != prev_file_id or isinstance(source, bytes)):
-            try:
-                await db.set_media_cache_async(_MENU_CACHE_KEY, new_file_id, curr_mtime)
-            except Exception:
-                pass
+            if db._async_conn is not None:
+                try:
+                    await db.set_media_cache_async(_MENU_CACHE_KEY, new_file_id, curr_mtime)
+                except Exception:
+                    pass
     return sent is not None
 
 
@@ -2772,6 +2776,11 @@ def _order_elapsed_seconds(order: Any) -> int:
         return 0
 
 
+_fulfillment_claimed_box: contextvars.ContextVar[list[bool] | None] = contextvars.ContextVar(
+    "_fulfillment_claimed_box", default=None
+)
+
+
 async def _sweep_single_pending_order(
     order: Any,
     semaphore: asyncio.Semaphore,
@@ -2804,7 +2813,17 @@ async def _sweep_single_pending_order(
 
     pk_status = str(pk_data.get("status", "")).upper()
     if pk_status == "PAID":
-        delivery_text = await execute_order_fulfillment(order_ref, order, send_notification=False)
+        claimed_box = [True]
+        token = _fulfillment_claimed_box.set(claimed_box)
+        try:
+            delivery_text = await execute_order_fulfillment(order_ref, order, send_notification=False)
+        finally:
+            _fulfillment_claimed_box.reset(token)
+
+        if not claimed_box[0]:
+            logger.info("Sweeper: order %s sudah diklaim proses lain, skip kirim receipt.", order_ref)
+            return
+
         fresh_order = await db.get_order_by_ref_async(order_ref)
         bot_instance = _app.bot if _app is not None else None
         chat_id = order["chat_id"] if "chat_id" in order.keys() else None
@@ -2830,10 +2849,14 @@ async def _sweep_pending_orders_once() -> None:
 
     max_seconds = config.ORDER_EXPIRY_MINUTES * 60
     semaphore = asyncio.Semaphore(_SWEEPER_CONCURRENCY)
-    await asyncio.gather(
+    results = await asyncio.gather(
         *(_sweep_single_pending_order(order, semaphore, max_seconds) for order in pending_orders),
         return_exceptions=True,
     )
+    for order, res in zip(pending_orders, results):
+        if isinstance(res, Exception):
+            ref = order["order_ref"] if order and "order_ref" in order.keys() else "unknown"
+            logger.error("Sweeper error pada order %s: %s", ref, res, exc_info=res)
 
 
 async def _payment_sweeper_loop(stop_event: asyncio.Event | None = None) -> None:
@@ -2861,31 +2884,30 @@ async def _payment_sweeper_loop(stop_event: asyncio.Event | None = None) -> None
         raise
 
 
-async def execute_order_fulfillment(order_ref: str, order, send_notification: bool = False) -> str:
+async def _execute_order_fulfillment_with_status(
+    order_ref: str, order: Any, send_notification: bool = False
+) -> tuple[str, bool]:
     """
-    Proses fulfillment order yang sudah berstatus PAID/PENDING.
-
-    BUG-01/02/11/12 — IDEMPOTENCY GUARD:
-    Menggunakan atomic DB transition PENDING→PROCESSING sehingga hanya SATU
-    proses (auto-check, cek-status, atau webhook) yang berhasil menjalankan
-    fulfillment. Proses lain akan menemukan status bukan PENDING dan langsung
-    return fulfillment yang sudah ada.
+    Jalankan fulfillment order dengan atomic idempotency guard PENDING -> PROCESSING.
+    Mengembalikan (delivery_text, claimed_by_us).
     """
     # Re-read fresh dari DB untuk menghindari stale data
     fresh_order = await db.get_order_by_ref_async(order_ref)
     if not fresh_order:
-        return ""
+        return "", False
 
     # Jika sudah diproses (bukan PENDING), kembalikan fulfillment yang ada
     if fresh_order["status"] in ("COMPLETED", "PROCESSING", "PAID"):
         logger.info("execute_order_fulfillment: order %s sudah %s, skip.", order_ref, fresh_order["status"])
-        return (fresh_order["fulfillment"] or "") if "fulfillment" in fresh_order.keys() else ""
+        existing = (fresh_order["fulfillment"] or "") if "fulfillment" in fresh_order.keys() else ""
+        return existing, False
 
     # Atomic lock: PENDING → PROCESSING (hanya satu coroutine yang berhasil)
     if not await db.mark_order_processing_if_pending_async(order_ref):
         # Proses lain sudah mengklaim order ini
         fresh_order = await db.get_order_by_ref_async(order_ref)
-        return (fresh_order["fulfillment"] or "") if (fresh_order and "fulfillment" in fresh_order.keys()) else ""
+        existing = (fresh_order["fulfillment"] or "") if (fresh_order and "fulfillment" in fresh_order.keys()) else ""
+        return existing, False
 
     # Re-read setelah mark (untuk mendapatkan data terbaru)
     order = await db.get_order_by_ref_async(order_ref) or order
@@ -2939,6 +2961,25 @@ async def execute_order_fulfillment(order_ref: str, order, send_notification: bo
         )
         await send_payment_notification(order["user_id"], order_ref, msg)
 
+    return delivery, True
+
+
+async def execute_order_fulfillment(order_ref: str, order, send_notification: bool = False) -> str:
+    """
+    Proses fulfillment order yang sudah berstatus PAID/PENDING.
+
+    BUG-01/02/11/12 — IDEMPOTENCY GUARD:
+    Menggunakan atomic DB transition PENDING→PROCESSING sehingga hanya SATU
+    proses (auto-check, cek-status, atau webhook) yang berhasil menjalankan
+    fulfillment. Proses lain akan menemukan status bukan PENDING dan langsung
+    return fulfillment yang sudah ada.
+    """
+    delivery, claimed = await _execute_order_fulfillment_with_status(
+        order_ref, order, send_notification=send_notification
+    )
+    claimed_box = _fulfillment_claimed_box.get()
+    if claimed_box is not None:
+        claimed_box[0] = claimed
     return delivery
 
 

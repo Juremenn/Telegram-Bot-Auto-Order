@@ -208,6 +208,99 @@ class TestPaymentSweeperAndAsyncCallers(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args[0], "ORD-WH-1")
         self.assertEqual(args[1]["paykita_id"], "pk_wh_1")
 
+    async def test_sweep_single_pending_order_skips_receipt_if_already_claimed_or_completed(self) -> None:
+        await db.upsert_user_async(100004, "racebuyer", "Race Buyer")
+        user_db_id = await db.get_user_db_id_async(100004)
+        prod = (await db.get_all_products_async())[0]
+
+        # Case 1: Order already COMPLETED before sweeper runs fulfillment
+        order_ref_done = "ORD-RACE-DONE"
+        await db.create_order_async(
+            order_ref=order_ref_done,
+            user_id=user_db_id,
+            product_id=prod["id"],
+            qty=1,
+            base_amount=prod["price"],
+        )
+        await db.update_order_paykita_async(
+            order_ref=order_ref_done,
+            paykita_id="pk_race_done",
+            final_amount=prod["price"],
+            qris_data="000201",
+            checkout_url="https://example.com/pay",
+            payment_info="{}",
+        )
+        await db.update_order_fulfillment_async(order_ref_done, "ALREADY_DELIVERED")
+        completed_order = await db.get_order_by_ref_async(order_ref_done)
+
+        import asyncio
+        sem = asyncio.Semaphore(5)
+        with (
+            patch.object(bot.paykita, "get_order_status", AsyncMock(return_value={"status": "PAID"})),
+            patch.object(bot, "_send_paid_receipt_to_user", AsyncMock()) as mock_receipt_1,
+        ):
+            await bot._sweep_single_pending_order(completed_order, sem, config.ORDER_EXPIRY_MINUTES * 60)
+        mock_receipt_1.assert_not_awaited()
+
+        # Case 2: Order looks PENDING initially, but webhook wins atomic claim (mark_order_processing_if_pending_async -> False)
+        order_ref_race = "ORD-RACE-CLAIM"
+        await db.create_order_async(
+            order_ref=order_ref_race,
+            user_id=user_db_id,
+            product_id=prod["id"],
+            qty=1,
+            base_amount=prod["price"],
+        )
+        await db.update_order_paykita_async(
+            order_ref=order_ref_race,
+            paykita_id="pk_race_claim",
+            final_amount=prod["price"],
+            qris_data="000201",
+            checkout_url="https://example.com/pay",
+            payment_info="{}",
+        )
+        pending_order = await db.get_order_by_ref_async(order_ref_race)
+
+        with (
+            patch.object(bot.paykita, "get_order_status", AsyncMock(return_value={"status": "PAID"})),
+            patch.object(bot.db, "mark_order_processing_if_pending_async", AsyncMock(return_value=False)),
+            patch.object(bot, "_send_paid_receipt_to_user", AsyncMock()) as mock_receipt_2,
+        ):
+            await bot._sweep_single_pending_order(pending_order, sem, config.ORDER_EXPIRY_MINUTES * 60)
+        mock_receipt_2.assert_not_awaited()
+
+    async def test_send_menu_photo_without_initialized_db_leaves_async_conn_none(self) -> None:
+        await db.close_db_async()
+        self.assertIsNone(db._async_conn)
+
+        img_path = os.path.join(self.tmp_dir.name, "menu_no_db.png")
+        with open(img_path, "wb") as f:
+            f.write(b"fake-png-no-db")
+
+        saved_cache = dict(bot._menu_photo_cache)
+        try:
+            bot._menu_photo_cache.clear()
+            bot._menu_photo_cache.update({"mtime": None, "bytes": None, "file_id": None})
+
+            msg = SimpleNamespace(
+                reply_photo=AsyncMock(
+                    return_value=SimpleNamespace(photo=[SimpleNamespace(file_id="FID_NO_DB")])
+                )
+            )
+            with patch.object(bot, "MENU_IMAGE_PATH", img_path):
+                ok = await bot._send_menu_photo(
+                    msg,
+                    text="Menu",
+                    reply_markup=InlineKeyboardMarkup([]),
+                    chat_id=12345,
+                )
+
+            self.assertTrue(ok)
+            self.assertIsNone(db._async_conn)
+        finally:
+            bot._menu_photo_cache.clear()
+            bot._menu_photo_cache.update(saved_cache)
+
 
 if __name__ == "__main__":
     unittest.main()
