@@ -51,6 +51,8 @@ from telegram.request import HTTPXRequest
 import config
 import database as db
 import paykita
+from broadcaster import BroadcastAlreadyRunningError, BroadcastManager
+from outbound import PriorityOutboundLimiter
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +68,16 @@ _payment_sweeper_task: asyncio.Task | None = None
 _payment_sweeper_stop_event: asyncio.Event | None = None
 _SWEEPER_INTERVAL_SECONDS = 12
 _SWEEPER_CONCURRENCY = 5
+# Outbound priority limiter & persistent broadcast engine
+_outbound_limiter: PriorityOutboundLimiter | None = None
+_broadcast_manager: BroadcastManager | None = None
+
+
+async def _dispatch_priority_high(coro_factory):
+    """Jalankan panggilan Telegram interaktif melalui lane prioritas tinggi (P0)."""
+    if _outbound_limiter is not None:
+        return await _outbound_limiter.run(priority=0, coro_factory=coro_factory)
+    return await coro_factory()
 
 
 async def _get_bot() -> Bot:
@@ -395,7 +407,7 @@ async def _safe_edit_or_send_text(
     reply_markup: InlineKeyboardMarkup | None = None,
     parse_mode: str = ParseMode.HTML,
     force_new: bool = False,
-) -> None:
+) -> Any:
     """
     Helper untuk menampilkan teks menu:
     - Jika force_new=True, atau pesan sebelumnya adalah FOTO, atau pesan sebelumnya adalah
@@ -409,39 +421,42 @@ async def _safe_edit_or_send_text(
 
         if force_new or is_invoice or (query.data and ":new" in query.data):
             # Pesan invoice / info akun tetap dipertahankan, kirim pesan menu baru di bawahnya
-            new_msg = await context.bot.send_message(
+            return await context.bot.send_message(
                 chat_id=update.effective_chat.id,
                 text=text,
                 reply_markup=reply_markup,
                 parse_mode=parse_mode,
             )
-            return
 
         try:
             if query.message.photo or query.message.animation:
                 try:
-                    await query.edit_message_caption(caption=text, reply_markup=reply_markup, parse_mode=parse_mode)
+                    edited = await query.edit_message_caption(caption=text, reply_markup=reply_markup, parse_mode=parse_mode)
+                    return edited if hasattr(edited, "message_id") else query.message
                 except Exception:
                     # Fallback: kirim pesan baru jika caption tidak bisa di-edit
-                    await context.bot.send_message(
+                    return await context.bot.send_message(
                         chat_id=update.effective_chat.id,
                         text=text,
                         reply_markup=reply_markup,
                         parse_mode=parse_mode,
                     )
             else:
-                await query.edit_message_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
+                edited = await query.edit_message_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
+                return edited if hasattr(edited, "message_id") else query.message
         except Exception as err:
             if "Message is not modified" not in str(err):
                 logger.warning("_safe_edit_or_send_text error: %s", err)
-                await context.bot.send_message(
+                return await context.bot.send_message(
                     chat_id=update.effective_chat.id,
                     text=text,
                     reply_markup=reply_markup,
                     parse_mode=parse_mode,
                 )
+            return query.message
     elif update.message:
-        await update.message.reply_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
+        return await update.message.reply_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
+    return None
 
 
 def _fmt_rupiah(amount: int) -> str:
@@ -1622,8 +1637,18 @@ async def _handle_admin_broadcast_start(update: Update, context: ContextTypes.DE
 
 
 async def _handle_admin_broadcast_send(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    global _outbound_limiter, _broadcast_manager
+
     user = update.effective_user
     if user is None or not _is_admin(user.id):
+        return
+
+    if _broadcast_manager is not None and _broadcast_manager.is_running:
+        await _safe_edit_or_send_text(
+            update,
+            context,
+            text="⏳ Broadcast sebelumnya masih berjalan. Mohon tunggu hingga selesai.",
+        )
         return
 
     bcast_text = context.user_data.get("broadcast_text", "")
@@ -1640,59 +1665,42 @@ async def _handle_admin_broadcast_send(update: Update, context: ContextTypes.DEF
     context.user_data.pop("broadcast_text", None)
     await db.clear_admin_state_async(user.id)
 
-    all_users = await db.get_all_users_async()
-    total_users = len(all_users)
+    if _broadcast_manager is None:
+        if _outbound_limiter is None:
+            _outbound_limiter = PriorityOutboundLimiter()
+            await _outbound_limiter.start()
+        _broadcast_manager = BroadcastManager(bot=context.bot, limiter=_outbound_limiter)
 
-    await _safe_edit_or_send_text(
+    total_users = await db.get_active_user_count_async()
+
+    status_msg = await _safe_edit_or_send_text(
         update, context,
         text=(
             f"⏳ <b>Sedang Mengirim Broadcast...</b>\n\n"
-            f"👥 Target: <b>{total_users} Pengguna</b>\n"
-            f"<i>Mohon tunggu hingga proses selesai.</i>"
+            f"👥 Target: <b>{total_users} Pengguna Aktif</b>\n"
+            f"<i>Proses berjalan di latar belakang. Laporan akan dikirim saat selesai.</i>"
         ),
     )
 
-    success_cnt = 0
-    fail_cnt = 0
+    status_chat_id = getattr(status_msg, "chat_id", None)
+    status_message_id = getattr(status_msg, "message_id", None)
+    if status_chat_id is None and update.callback_query and update.callback_query.message:
+        status_chat_id = update.callback_query.message.chat_id
+        status_message_id = update.callback_query.message.message_id
 
-    for u in all_users:
-        tg_id = u["telegram_id"]
-        try:
-            await context.bot.send_message(
-                chat_id=tg_id,
-                text=bcast_text,
-                parse_mode=ParseMode.HTML,
-            )
-            success_cnt += 1
-            await asyncio.sleep(0.04)  # Mencegah rate-limit Telegram (maks 30 msg/detik)
-        except Exception:
-            try:
-                # Fallback kirim plain text jika ada masalah parsing HTML
-                await context.bot.send_message(
-                    chat_id=tg_id,
-                    text=bcast_text,
-                )
-                success_cnt += 1
-                await asyncio.sleep(0.04)
-            except Exception:
-                fail_cnt += 1
-
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("⚙️ Panel Owner", callback_data="admin:stock")],
-        [InlineKeyboardButton("🏠 Menu Utama", callback_data="menu:main")],
-    ])
-
-    await context.bot.send_message(
-        chat_id=user.id,
-        text=(
-            f"🎉 <b>Laporan Pengiriman Broadcast Selesai!</b>\n\n"
-            f"✅ Berhasil Terkirim : <b>{success_cnt}</b>\n"
-            f"❌ Gagal / Diblokir : <b>{fail_cnt}</b>\n"
-            f"📊 Total Sasaran : <b>{total_users} Pengguna</b>"
-        ),
-        reply_markup=keyboard,
-        parse_mode=ParseMode.HTML,
-    )
+    try:
+        await _broadcast_manager.enqueue_and_start(
+            admin_id=user.id,
+            text=bcast_text,
+            status_chat_id=status_chat_id,
+            status_message_id=status_message_id,
+        )
+    except BroadcastAlreadyRunningError:
+        await _safe_edit_or_send_text(
+            update,
+            context,
+            text="⏳ Broadcast sebelumnya masih berjalan. Mohon tunggu hingga selesai.",
+        )
 
 
 # ── Handler Tambah Produk ─────────────────────────────────────────────────────
@@ -2736,25 +2744,31 @@ async def _send_paid_receipt_to_user(
 
     if message_id:
         try:
-            await bot_instance.delete_message(chat_id=target_chat_id, message_id=message_id)
+            await _dispatch_priority_high(
+                lambda: bot_instance.delete_message(chat_id=target_chat_id, message_id=message_id)
+            )
         except Exception:
             pass
 
-    new_msg = await _send_with_effect(
-        bot_instance,
-        chat_id=target_chat_id,
-        text=text,
-        reply_markup=InlineKeyboardMarkup(buttons),
-        effect_id=EFFECT_PARTY,
+    new_msg = await _dispatch_priority_high(
+        lambda: _send_with_effect(
+            bot_instance,
+            chat_id=target_chat_id,
+            text=text,
+            reply_markup=InlineKeyboardMarkup(buttons),
+            effect_id=EFFECT_PARTY,
+        )
     )
 
     if new_msg:
         await db.update_order_telegram_msg_async(order_ref, new_msg.chat_id, new_msg.message_id)
         try:
-            await bot_instance.pin_chat_message(
-                chat_id=new_msg.chat_id,
-                message_id=new_msg.message_id,
-                disable_notification=False,
+            await _dispatch_priority_high(
+                lambda: bot_instance.pin_chat_message(
+                    chat_id=new_msg.chat_id,
+                    message_id=new_msg.message_id,
+                    disable_notification=False,
+                )
             )
             logger.info("Order %s berhasil di-pin di chat %s", order_ref, new_msg.chat_id)
         except Exception as e:
@@ -3195,10 +3209,12 @@ async def _notify_admin_new_order(order_ref: str, user, product, amount_text: st
             f"💰 Nominal: {amount_text}\n"
             f"⏳ Status : PENDING"
         )
-        await _app.bot.send_message(
-            chat_id=config.ADMIN_TELEGRAM_ID,
-            text=text,
-            parse_mode=ParseMode.HTML,
+        await _dispatch_priority_high(
+            lambda: _app.bot.send_message(
+                chat_id=config.ADMIN_TELEGRAM_ID,
+                text=text,
+                parse_mode=ParseMode.HTML,
+            )
         )
     except Exception:
         logger.exception("Gagal kirim notifikasi order baru ke admin")
@@ -3222,9 +3238,11 @@ async def send_payment_notification(user_db_id: int, order_ref: str, fulfillment
         order = await db.get_order_by_ref_async(order_ref)
         if order and order["chat_id"] and order["message_id"]:
             try:
-                await bot_instance.delete_message(
-                    chat_id=order["chat_id"],
-                    message_id=order["message_id"],
+                await _dispatch_priority_high(
+                    lambda: bot_instance.delete_message(
+                        chat_id=order["chat_id"],
+                        message_id=order["message_id"],
+                    )
                 )
             except Exception:
                 pass
@@ -3233,34 +3251,40 @@ async def send_payment_notification(user_db_id: int, order_ref: str, fulfillment
             [InlineKeyboardButton("🛍️ Beli Produk Lain", callback_data="menu:products:new")],
             [InlineKeyboardButton("🏠 Menu Utama", callback_data="menu:main:new")],
         ]
-        new_msg = await _send_with_effect(
-            bot_instance,
-            chat_id=telegram_id,
-            text=fulfillment,
-            reply_markup=InlineKeyboardMarkup(buttons),
-            effect_id=EFFECT_PARTY,
+        new_msg = await _dispatch_priority_high(
+            lambda: _send_with_effect(
+                bot_instance,
+                chat_id=telegram_id,
+                text=fulfillment,
+                reply_markup=InlineKeyboardMarkup(buttons),
+                effect_id=EFFECT_PARTY,
+            )
         )
         if new_msg:
             await db.update_order_telegram_msg_async(order_ref, new_msg.chat_id, new_msg.message_id)
             try:
-                await bot_instance.pin_chat_message(
-                    chat_id=new_msg.chat_id,
-                    message_id=new_msg.message_id,
-                    disable_notification=False,
+                await _dispatch_priority_high(
+                    lambda: bot_instance.pin_chat_message(
+                        chat_id=new_msg.chat_id,
+                        message_id=new_msg.message_id,
+                        disable_notification=False,
+                    )
                 )
             except Exception as e:
                 logger.warning("Gagal pin pesan order %s: %s", order_ref, e)
 
         # Notifikasi ke admin (hanya jika pembeli bukan admin sendiri)
         if telegram_id != config.ADMIN_TELEGRAM_ID:
-            await bot_instance.send_message(
-                chat_id=config.ADMIN_TELEGRAM_ID,
-                text=(
-                    f"✅ <b>Order Selesai Dibayar</b>\n\n"
-                    f"🆔 Ref: <code>{order_ref}</code>\n"
-                    f"👤 User ID: {telegram_id}"
-                ),
-                parse_mode=ParseMode.HTML,
+            await _dispatch_priority_high(
+                lambda: bot_instance.send_message(
+                    chat_id=config.ADMIN_TELEGRAM_ID,
+                    text=(
+                        f"✅ <b>Order Selesai Dibayar</b>\n\n"
+                        f"🆔 Ref: <code>{order_ref}</code>\n"
+                        f"👤 User ID: {telegram_id}"
+                    ),
+                    parse_mode=ParseMode.HTML,
+                )
             )
     except Exception:
         logger.exception("Gagal kirim notifikasi ke user telegram_id=%s", telegram_id)
@@ -3705,12 +3729,14 @@ async def _send_channel_invoice(order_ref: str, order) -> None:
             store_channel=channel,
         )
 
-        await bot_instance.send_photo(
-            chat_id=channel,
-            photo=photo_bio,
-            caption=invoice_text,
-            reply_markup=keyboard,
-            parse_mode=ParseMode.HTML,
+        await _dispatch_priority_high(
+            lambda: bot_instance.send_photo(
+                chat_id=channel,
+                photo=photo_bio,
+                caption=invoice_text,
+                reply_markup=keyboard,
+                parse_mode=ParseMode.HTML,
+            )
         )
         log_invoice(f"Struk order {order_ref} ({prod_name_raw}) berhasil diposting ke {channel}")
     except Exception as e:
@@ -3723,9 +3749,14 @@ async def _send_channel_invoice(order_ref: str, order) -> None:
 
 async def post_init(application: Application) -> None:
     """Inisialisasi async DB, daftarkan command ke BotFather, dan jalankan sweeper."""
-    global _payment_sweeper_task, _payment_sweeper_stop_event
+    global _payment_sweeper_task, _payment_sweeper_stop_event, _outbound_limiter, _broadcast_manager
 
     await db.init_db_async()
+
+    _outbound_limiter = PriorityOutboundLimiter()
+    await _outbound_limiter.start()
+    _broadcast_manager = BroadcastManager(bot=application.bot, limiter=_outbound_limiter)
+    await _broadcast_manager.resume_pending_jobs()
 
     # BUG-08: Daftarkan command publik (tanpa /admin) untuk semua user
     public_commands = [
@@ -3839,7 +3870,20 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
 
 async def post_shutdown(application: Application) -> None:
     """Bersihkan resource koneksi eksternal dan sweeper saat bot shutdown."""
-    global _payment_sweeper_task, _payment_sweeper_stop_event
+    global _payment_sweeper_task, _payment_sweeper_stop_event, _outbound_limiter, _broadcast_manager
+    if _broadcast_manager is not None:
+        try:
+            await _broadcast_manager.stop()
+        except Exception:
+            logger.exception("Gagal menghentikan broadcast manager saat shutdown")
+        _broadcast_manager = None
+    if _outbound_limiter is not None:
+        try:
+            await _outbound_limiter.stop()
+        except Exception:
+            logger.exception("Gagal menghentikan outbound limiter saat shutdown")
+        _outbound_limiter = None
+
     if _payment_sweeper_stop_event is not None:
         _payment_sweeper_stop_event.set()
     if _payment_sweeper_task is not None:
