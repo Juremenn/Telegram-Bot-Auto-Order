@@ -14,6 +14,7 @@ import sys
 import os
 import io
 import asyncio
+import threading
 import logging
 import uuid
 import json
@@ -310,6 +311,11 @@ def generate_qris_image(qris_string: str) -> io.BytesIO:
     img.save(bio, "PNG")
     bio.seek(0)
     return bio
+
+
+async def generate_qris_image_async(qris_string: str) -> io.BytesIO:
+    """Offload synchronous QRIS image generation to a worker thread."""
+    return await asyncio.to_thread(generate_qris_image, qris_string)
 
 
 def _is_protected_message(message: Any) -> bool:
@@ -2623,7 +2629,7 @@ async def _process_purchase(
             pass
         msg = await context.bot.send_photo(
             chat_id=update.effective_chat.id,
-            photo=generate_qris_image(result.qris_data),
+            photo=await generate_qris_image_async(result.qris_data),
             caption=text,
             reply_markup=InlineKeyboardMarkup(buttons),
             parse_mode=ParseMode.HTML,
@@ -2991,7 +2997,7 @@ async def _show_order_detail(
     elif update.message:
         if order["status"] == "PENDING" and order["qris_data"]:
             await update.message.reply_photo(
-                photo=generate_qris_image(order["qris_data"]),
+                photo=await generate_qris_image_async(order["qris_data"]),
                 caption=text,
                 reply_markup=InlineKeyboardMarkup(buttons),
                 parse_mode=ParseMode.HTML,
@@ -3262,6 +3268,90 @@ def _draw_rubber_stamp(
     base_img.paste(rotated, (paste_x, paste_y), rotated)
 
 
+_INVOICE_BASE_TEMPLATE: Image.Image | None = None
+_INVOICE_BASE_TEMPLATE_LOCK = threading.Lock()
+
+
+def _get_invoice_base_template() -> Image.Image:
+    """Render and cache the static invoice paper, shadow, notches, and header divider."""
+    global _INVOICE_BASE_TEMPLATE
+    template = _INVOICE_BASE_TEMPLATE
+    if template is None:
+        with _INVOICE_BASE_TEMPLATE_LOCK:
+            template = _INVOICE_BASE_TEMPLATE
+            if template is None:
+                width, height = 1080, 1080
+                desk_bg = (232, 226, 214)
+                paper_bg = (252, 251, 247)
+                paper_edge = (214, 208, 196)
+
+                img = Image.new("RGBA", (width, height), (*desk_bg, 255))
+
+                # Geometri kertas nota dengan tepi gerigi atas & bawah
+                p_left, p_right = 140, 940
+                p_top, p_bottom = 58, 1022
+                tooth_w, tooth_h = 20, 10
+
+                poly_points: list[tuple[int, int]] = [(p_left, p_top + tooth_h)]
+                for x in range(p_left, p_right, tooth_w):
+                    poly_points.append((x + tooth_w // 2, p_top))
+                    poly_points.append((min(x + tooth_w, p_right), p_top + tooth_h))
+                poly_points.append((p_right, p_bottom - tooth_h))
+                for x in range(p_right, p_left, -tooth_w):
+                    poly_points.append((x - tooth_w // 2, p_bottom))
+                    poly_points.append((max(x - tooth_w, p_left), p_bottom - tooth_h))
+
+                # Bayangan tunggal untuk memisahkan kertas nota dari alas meja
+                shadow_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+                sh_draw = ImageDraw.Draw(shadow_layer)
+                shifted_poly = [(px, py + 12) for (px, py) in poly_points]
+                sh_draw.polygon(shifted_poly, fill=(65, 55, 42, 42))
+                shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=14))
+                img = Image.alpha_composite(img, shadow_layer)
+
+                draw = ImageDraw.Draw(img)
+                draw.polygon(poly_points, fill=(*paper_bg, 255))
+                draw.line(poly_points + [poly_points[0]], fill=(*paper_edge, 255), width=2)
+
+                # Takik sobekan setengah lingkaran murni di sisi dalam kertas (die-cut notch)
+                notch_y, notch_r = 248, 12
+                # Kiri: potong ke dalam kertas (arc -90..90), kanan: potong ke dalam kertas (arc 90..270)
+                draw.pieslice(
+                    [p_left - notch_r, notch_y - notch_r, p_left + notch_r, notch_y + notch_r],
+                    start=-90,
+                    end=90,
+                    fill=(*desk_bg, 255),
+                )
+                draw.arc(
+                    [p_left - notch_r, notch_y - notch_r, p_left + notch_r, notch_y + notch_r],
+                    start=-90,
+                    end=90,
+                    fill=(*paper_edge, 255),
+                    width=2,
+                )
+                draw.pieslice(
+                    [p_right - notch_r, notch_y - notch_r, p_right + notch_r, notch_y + notch_r],
+                    start=90,
+                    end=270,
+                    fill=(*desk_bg, 255),
+                )
+                draw.arc(
+                    [p_right - notch_r, notch_y - notch_r, p_right + notch_r, notch_y + notch_r],
+                    start=90,
+                    end=270,
+                    fill=(*paper_edge, 255),
+                    width=2,
+                )
+
+                _draw_dashed_line(
+                    draw, p_left + 28, p_right - 28, notch_y, fill=paper_edge, dash=12, gap=9, width=2
+                )
+
+                _INVOICE_BASE_TEMPLATE = img
+                template = img
+    return template.copy()
+
+
 def generate_invoice_image(
     order_ref: str,
     product_name: str,
@@ -3272,11 +3362,7 @@ def generate_invoice_image(
     store_channel: str = "@nelstores",
 ) -> io.BytesIO:
     """Generate gambar nota/struk kertas klasik Sonel Store (1080x1080)."""
-    width, height = 1080, 1080
-
     # Palet template nota klasik: alas batu hangat, kertas krem, tinta arang, 1 tinta stempel
-    desk_bg = (232, 226, 214)
-    paper_bg = (252, 251, 247)
     paper_edge = (214, 208, 196)
     ink_primary = (28, 25, 23)
     ink_muted = (87, 83, 78)
@@ -3284,63 +3370,9 @@ def generate_invoice_image(
     rule_strong = (68, 64, 60)
     stamp_ink = (22, 101, 52)
 
-    img = Image.new("RGBA", (width, height), (*desk_bg, 255))
-
-    # Geometri kertas nota dengan tepi gerigi atas & bawah
     p_left, p_right = 140, 940
-    p_top, p_bottom = 58, 1022
-    tooth_w, tooth_h = 20, 10
-
-    poly_points: list[tuple[int, int]] = [(p_left, p_top + tooth_h)]
-    for x in range(p_left, p_right, tooth_w):
-        poly_points.append((x + tooth_w // 2, p_top))
-        poly_points.append((min(x + tooth_w, p_right), p_top + tooth_h))
-    poly_points.append((p_right, p_bottom - tooth_h))
-    for x in range(p_right, p_left, -tooth_w):
-        poly_points.append((x - tooth_w // 2, p_bottom))
-        poly_points.append((max(x - tooth_w, p_left), p_bottom - tooth_h))
-
-    # Bayangan tunggal untuk memisahkan kertas nota dari alas meja
-    shadow_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    sh_draw = ImageDraw.Draw(shadow_layer)
-    shifted_poly = [(px, py + 12) for (px, py) in poly_points]
-    sh_draw.polygon(shifted_poly, fill=(65, 55, 42, 42))
-    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=14))
-    img = Image.alpha_composite(img, shadow_layer)
-
+    img = _get_invoice_base_template()
     draw = ImageDraw.Draw(img)
-    draw.polygon(poly_points, fill=(*paper_bg, 255))
-    draw.line(poly_points + [poly_points[0]], fill=(*paper_edge, 255), width=2)
-
-    # Takik sobekan setengah lingkaran murni di sisi dalam kertas (die-cut notch)
-    notch_y, notch_r = 248, 12
-    # Kiri: potong ke dalam kertas (arc -90..90), kanan: potong ke dalam kertas (arc 90..270)
-    draw.pieslice(
-        [p_left - notch_r, notch_y - notch_r, p_left + notch_r, notch_y + notch_r],
-        start=-90,
-        end=90,
-        fill=(*desk_bg, 255),
-    )
-    draw.arc(
-        [p_left - notch_r, notch_y - notch_r, p_left + notch_r, notch_y + notch_r],
-        start=-90,
-        end=90,
-        fill=(*paper_edge, 255),
-        width=2,
-    )
-    draw.pieslice(
-        [p_right - notch_r, notch_y - notch_r, p_right + notch_r, notch_y + notch_r],
-        start=90,
-        end=270,
-        fill=(*desk_bg, 255),
-    )
-    draw.arc(
-        [p_right - notch_r, notch_y - notch_r, p_right + notch_r, notch_y + notch_r],
-        start=90,
-        end=270,
-        fill=(*paper_edge, 255),
-        width=2,
-    )
 
     # Tipografi: sans-serif untuk identitas toko/produk/total, monospace untuk data struk
     font_brand = _get_invoice_font("sans", 44, bold=True)
@@ -3367,8 +3399,6 @@ def generate_invoice_image(
     sub_text = "BUKTI PEMBAYARAN RESMI"
     sub_w = draw.textlength(sub_text, font=font_sub)
     draw.text((cx - sub_w / 2, 168), sub_text, fill=ink_muted, font=font_sub)
-
-    _draw_dashed_line(draw, p_left + 28, p_right - 28, notch_y, fill=paper_edge, dash=12, gap=9, width=2)
 
     # 2. Metadata Order & Waktu (2 kolom asimetris)
     meta_y = 282
@@ -3472,6 +3502,11 @@ def generate_invoice_image(
     return bio
 
 
+async def generate_invoice_image_async(**kwargs: Any) -> io.BytesIO:
+    """Offload synchronous invoice image rendering to a worker thread."""
+    return await asyncio.to_thread(generate_invoice_image, **kwargs)
+
+
 async def _send_channel_invoice(order_ref: str, order) -> None:
     """
     Kirim invoice / struk transaksi sukses beserta gambar JPG ke channel Telegram (@nelstores).
@@ -3535,7 +3570,7 @@ async def _send_channel_invoice(order_ref: str, order) -> None:
         ])
 
         # Generate gambar struk JPG otomatis
-        photo_bio = generate_invoice_image(
+        photo_bio = await generate_invoice_image_async(
             order_ref=order_ref,
             product_name=prod_name_raw,
             qty=qty,
