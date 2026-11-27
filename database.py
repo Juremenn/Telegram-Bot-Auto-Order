@@ -7,17 +7,140 @@ Tabel:
 - orders  : rekap order dan status pembayaran
 """
 
+import asyncio
 import sqlite3
 import os
 import json
 import logging
 from datetime import datetime, timezone
 from contextlib import contextmanager
-from typing import Generator
+from typing import Any, Awaitable, Callable, Generator, TypeVar
+
+import aiosqlite
 
 import config
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+_async_conn: aiosqlite.Connection | None = None
+_async_conn_loop: asyncio.AbstractEventLoop | None = None
+_write_lock: asyncio.Lock | None = None
+_write_lock_loop: asyncio.AbstractEventLoop | None = None
+_conn_init_lock: asyncio.Lock | None = None
+_conn_init_lock_loop: asyncio.AbstractEventLoop | None = None
+
+_ASYNC_PRAGMAS = (
+    "PRAGMA foreign_keys=ON",
+    "PRAGMA journal_mode=WAL",
+    "PRAGMA synchronous=NORMAL",
+    "PRAGMA busy_timeout=5000",
+    "PRAGMA temp_store=MEMORY",
+    "PRAGMA mmap_size=67108864",
+    "PRAGMA cache_size=-16000",
+)
+
+
+def _get_conn_init_lock() -> asyncio.Lock:
+    """Ambil lock inisialisasi koneksi async untuk event loop yang sedang berjalan."""
+    global _conn_init_lock, _conn_init_lock_loop
+    loop = asyncio.get_running_loop()
+    if _conn_init_lock is None or _conn_init_lock_loop is not loop:
+        _conn_init_lock = asyncio.Lock()
+        _conn_init_lock_loop = loop
+    return _conn_init_lock
+
+
+def _get_write_lock() -> asyncio.Lock:
+    """Ambil write lock async untuk event loop yang sedang berjalan."""
+    global _write_lock, _write_lock_loop
+    loop = asyncio.get_running_loop()
+    if _write_lock is None or _write_lock_loop is not loop:
+        _write_lock = asyncio.Lock()
+        _write_lock_loop = loop
+    return _write_lock
+
+
+async def get_async_conn() -> aiosqlite.Connection:
+    """Ambil atau buka koneksi aiosqlite persisten untuk event loop aktif."""
+    global _async_conn, _async_conn_loop
+    loop = asyncio.get_running_loop()
+    if _async_conn is not None and _async_conn_loop is loop:
+        return _async_conn
+
+    async with _get_conn_init_lock():
+        if _async_conn is not None and _async_conn_loop is loop:
+            return _async_conn
+
+        if _async_conn is not None:
+            try:
+                await _async_conn.close()
+            except Exception:
+                pass
+            _async_conn = None
+            _async_conn_loop = None
+
+        db_dir = os.path.dirname(config.DB_PATH)
+        if db_dir:
+            os.makedirs(db_dir, exist_ok=True)
+
+        conn = await aiosqlite.connect(config.DB_PATH, timeout=10.0)
+        conn.row_factory = aiosqlite.Row
+        for pragma in _ASYNC_PRAGMAS:
+            await conn.execute(pragma)
+        await conn.commit()
+
+        _async_conn = conn
+        _async_conn_loop = loop
+        return conn
+
+
+async def init_db_async() -> None:
+    """Inisialisasi skema database lalu siapkan koneksi aiosqlite persisten."""
+    await asyncio.to_thread(init_db)
+    await get_async_conn()
+
+
+async def close_db_async() -> None:
+    """Tutup koneksi aiosqlite persisten dan reset lock per-loop."""
+    global _async_conn, _async_conn_loop, _write_lock, _write_lock_loop, _conn_init_lock, _conn_init_lock_loop
+    if _async_conn is not None:
+        try:
+            await _async_conn.close()
+        except Exception:
+            pass
+    _async_conn = None
+    _async_conn_loop = None
+    _write_lock = None
+    _write_lock_loop = None
+    _conn_init_lock = None
+    _conn_init_lock_loop = None
+
+
+async def _fetch_one(sql: str, params: tuple[Any, ...] = ()) -> aiosqlite.Row | None:
+    conn = await get_async_conn()
+    async with conn.execute(sql, params) as cur:
+        return await cur.fetchone()
+
+
+async def _fetch_all(sql: str, params: tuple[Any, ...] = ()) -> list[aiosqlite.Row]:
+    conn = await get_async_conn()
+    async with conn.execute(sql, params) as cur:
+        return list(await cur.fetchall())
+
+
+async def _run_write(fn: Callable[[aiosqlite.Connection], Awaitable[T]]) -> T:
+    """Jalankan operasi tulis DB di bawah _write_lock dengan commit/rollback eksplisit."""
+    async with _get_write_lock():
+        conn = await get_async_conn()
+        try:
+            result = await fn(conn)
+            await conn.commit()
+            return result
+        except Exception:
+            await conn.rollback()
+            raise
 
 
 # ── Koneksi ───────────────────────────────────────────────────────────────────
@@ -789,3 +912,626 @@ def clear_admin_state(telegram_id: int) -> None:
     """Hapus state admin dari database."""
     with get_db() as conn:
         conn.execute("DELETE FROM admin_states WHERE telegram_id = ?", (telegram_id,))
+
+
+# ── Async Helper: Users ───────────────────────────────────────────────────────
+
+async def upsert_user_async(telegram_id: int, username: str | None, full_name: str) -> None:
+    """Simpan atau perbarui data pengguna secara async."""
+    async def _op(conn: aiosqlite.Connection) -> None:
+        await conn.execute(
+            """
+            INSERT INTO users (telegram_id, username, full_name)
+            VALUES (?, ?, ?)
+            ON CONFLICT(telegram_id) DO UPDATE SET
+                username  = excluded.username,
+                full_name = excluded.full_name
+            """,
+            (telegram_id, username, full_name),
+        )
+
+    await _run_write(_op)
+
+
+async def get_user_db_id_async(telegram_id: int) -> int | None:
+    """Ambil primary key (id) pengguna berdasarkan telegram_id secara async."""
+    row = await _fetch_one("SELECT id FROM users WHERE telegram_id = ?", (telegram_id,))
+    return row["id"] if row else None
+
+
+async def get_user_telegram_id_async(user_db_id: int) -> int | None:
+    """Ambil telegram_id pengguna berdasarkan primary key id secara async."""
+    row = await _fetch_one("SELECT telegram_id FROM users WHERE id = ?", (user_db_id,))
+    return row["telegram_id"] if row else None
+
+
+async def get_user_summary_async(user_db_id: int) -> aiosqlite.Row | None:
+    """Ambil ringkasan nama dan username pengguna berdasarkan id secara async."""
+    return await _fetch_one("SELECT full_name, username FROM users WHERE id = ?", (user_db_id,))
+
+
+async def get_all_users_async() -> list[aiosqlite.Row]:
+    """Ambil semua pengguna terdaftar secara async."""
+    return await _fetch_all(
+        "SELECT telegram_id, username, full_name, created_at FROM users ORDER BY id ASC"
+    )
+
+
+async def get_user_count_async() -> int:
+    """Hitung total pengguna terdaftar secara async."""
+    row = await _fetch_one("SELECT COUNT(*) AS cnt FROM users")
+    return row["cnt"] if row else 0
+
+
+# ── Async Helper: Products ────────────────────────────────────────────────────
+
+async def get_all_products_async(only_in_stock: bool = False) -> list[aiosqlite.Row]:
+    """Ambil daftar produk aktif secara async."""
+    if only_in_stock:
+        return await _fetch_all(
+            "SELECT * FROM products WHERE is_active = 1 AND (stock > 0 OR stock = -1) ORDER BY id"
+        )
+    return await _fetch_all("SELECT * FROM products WHERE is_active = 1 ORDER BY id")
+
+
+async def get_product_async(product_id: int, include_inactive: bool = False) -> aiosqlite.Row | None:
+    """Ambil detail satu produk secara async."""
+    if include_inactive:
+        return await _fetch_one("SELECT * FROM products WHERE id = ?", (product_id,))
+    return await _fetch_one(
+        "SELECT * FROM products WHERE id = ? AND is_active = 1", (product_id,)
+    )
+
+
+async def add_product_async(
+    name: str,
+    description: str,
+    price: int,
+    stock: int = -1,
+    delivery_content: str = "",
+) -> int:
+    """Tambah produk baru ke katalog secara async."""
+    async def _op(conn: aiosqlite.Connection) -> int:
+        cursor = await conn.execute(
+            """
+            INSERT INTO products (name, description, price, stock, delivery_content, is_active)
+            VALUES (?, ?, ?, ?, ?, 1)
+            """,
+            (name, description, price, stock, delivery_content),
+        )
+        return cursor.lastrowid  # type: ignore[return-value]
+
+    return await _run_write(_op)
+
+
+_PRODUCT_UPDATABLE_COLUMNS = frozenset(
+    {"delivery_content", "name", "description", "price", "stock"}
+)
+
+
+async def _update_product_column_async(product_id: int, column: str, value: Any) -> None:
+    """Helper internal untuk memperbarui satu kolom produk secara async."""
+    if column not in _PRODUCT_UPDATABLE_COLUMNS:
+        raise ValueError(f"Unsupported product column: {column}")
+
+    async def _op(conn: aiosqlite.Connection) -> None:
+        await conn.execute(f"UPDATE products SET {column} = ? WHERE id = ?", (value, product_id))
+
+    await _run_write(_op)
+
+
+async def update_product_delivery_content_async(product_id: int, delivery_content: str) -> None:
+    """Ubah pesan pengiriman / info akun produk secara async."""
+    await _update_product_column_async(product_id, "delivery_content", delivery_content)
+
+
+async def update_product_name_async(product_id: int, name: str) -> None:
+    """Ubah nama produk secara async."""
+    await _update_product_column_async(product_id, "name", name)
+
+
+async def update_product_description_async(product_id: int, description: str) -> None:
+    """Ubah deskripsi produk secara async."""
+    await _update_product_column_async(product_id, "description", description)
+
+
+async def update_product_price_async(product_id: int, price: int) -> None:
+    """Ubah harga produk secara async."""
+    await _update_product_column_async(product_id, "price", price)
+
+
+async def update_product_stock_async(product_id: int, new_stock: int) -> None:
+    """Ubah jumlah stok produk secara async."""
+    await _update_product_column_async(product_id, "stock", new_stock)
+
+
+async def adjust_product_stock_async(product_id: int, delta: int) -> int | None:
+    """Tambah atau kurangi stok produk secara async."""
+    async def _op(conn: aiosqlite.Connection) -> int | None:
+        async with conn.execute("SELECT stock FROM products WHERE id = ?", (product_id,)) as cur:
+            prod = await cur.fetchone()
+        if not prod:
+            return None
+        current = prod["stock"]
+        if current == -1:
+            new_stock = max(0, delta) if delta > 0 else 0
+        else:
+            new_stock = max(0, current + delta)
+        await conn.execute("UPDATE products SET stock = ? WHERE id = ?", (new_stock, product_id))
+        return new_stock
+
+    return await _run_write(_op)
+
+
+async def delete_product_async(product_id: int) -> None:
+    """Nonaktifkan atau hapus produk dari katalog secara async."""
+    async def _op(conn: aiosqlite.Connection) -> None:
+        async with conn.execute(
+            "SELECT COUNT(*) AS cnt FROM orders WHERE product_id = ?", (product_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        orders_cnt = row["cnt"] if row else 0
+
+        if orders_cnt > 0:
+            await conn.execute("UPDATE products SET is_active = 0 WHERE id = ?", (product_id,))
+        else:
+            await conn.execute("DELETE FROM product_stocks WHERE product_id = ?", (product_id,))
+            await conn.execute("DELETE FROM products WHERE id = ?", (product_id,))
+
+    await _run_write(_op)
+
+
+# ── Async Helper: Stock Items ─────────────────────────────────────────────────
+
+async def _sync_product_stock_count_locked(conn: aiosqlite.Connection, product_id: int) -> int:
+    """Sinkronisasi kolom stock produk menggunakan koneksi yang sudah memegang _write_lock."""
+    async with conn.execute("SELECT stock FROM products WHERE id = ?", (product_id,)) as cur:
+        prod = await cur.fetchone()
+    if not prod:
+        return 0
+
+    async with conn.execute(
+        "SELECT COUNT(*) AS avail FROM product_stocks WHERE product_id = ? AND is_used = 0",
+        (product_id,),
+    ) as cur:
+        avail_row = await cur.fetchone()
+    avail = avail_row["avail"] if avail_row else 0
+
+    if prod["stock"] != -1 or avail > 0:
+        await conn.execute("UPDATE products SET stock = ? WHERE id = ?", (avail, product_id))
+        return avail
+    return -1
+
+
+async def add_stock_items_async(product_id: int, items: list[str]) -> int:
+    """Tambah satu atau beberapa item stok akun ke pool produk secara async."""
+    clean_items = [it.strip() for it in items if it.strip()]
+    if not clean_items:
+        return 0
+
+    async def _op(conn: aiosqlite.Connection) -> int:
+        await conn.executemany(
+            "INSERT INTO product_stocks (product_id, content, is_used) VALUES (?, ?, 0)",
+            [(product_id, it) for it in clean_items],
+        )
+        await _sync_product_stock_count_locked(conn, product_id)
+        return len(clean_items)
+
+    return await _run_write(_op)
+
+
+async def get_available_stock_items_async(product_id: int) -> list[aiosqlite.Row]:
+    """Ambil semua stok yang masih tersedia secara async."""
+    return await _fetch_all(
+        "SELECT * FROM product_stocks WHERE product_id = ? AND is_used = 0 ORDER BY id ASC",
+        (product_id,),
+    )
+
+
+async def get_all_stock_items_async(product_id: int) -> list[aiosqlite.Row]:
+    """Ambil semua stok (tersedia & terjual) secara async."""
+    return await _fetch_all(
+        "SELECT * FROM product_stocks WHERE product_id = ? ORDER BY is_used ASC, id ASC",
+        (product_id,),
+    )
+
+
+async def get_stock_item_async(stock_id: int) -> aiosqlite.Row | None:
+    """Ambil data satu item stok berdasarkan ID secara async."""
+    return await _fetch_one("SELECT * FROM product_stocks WHERE id = ?", (stock_id,))
+
+
+async def update_stock_item_content_async(stock_id: int, content: str) -> None:
+    """Edit isi pesan info akun pada stok tertentu secara async."""
+    async def _op(conn: aiosqlite.Connection) -> None:
+        await conn.execute("UPDATE product_stocks SET content = ? WHERE id = ?", (content, stock_id))
+
+    await _run_write(_op)
+
+
+async def delete_stock_item_async(stock_id: int) -> None:
+    """Hapus satu item stok secara async."""
+    async def _op(conn: aiosqlite.Connection) -> None:
+        async with conn.execute(
+            "SELECT product_id FROM product_stocks WHERE id = ?", (stock_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        if row:
+            product_id = row["product_id"]
+            await conn.execute("DELETE FROM product_stocks WHERE id = ?", (stock_id,))
+            await _sync_product_stock_count_locked(conn, product_id)
+
+    await _run_write(_op)
+
+
+async def claim_stock_item_async(product_id: int, order_id: int | None = None) -> str | None:
+    """Ambil dan hapus 1 item stok ready (FIFO) secara async."""
+    async def _op(conn: aiosqlite.Connection) -> str | None:
+        async with conn.execute(
+            "SELECT id, content FROM product_stocks WHERE product_id = ? AND is_used = 0 ORDER BY id ASC LIMIT 1",
+            (product_id,),
+        ) as cur:
+            item = await cur.fetchone()
+        if item:
+            await conn.execute("DELETE FROM product_stocks WHERE id = ?", (item["id"],))
+            content = item["content"]
+        else:
+            content = None
+        await _sync_product_stock_count_locked(conn, product_id)
+        return content
+
+    return await _run_write(_op)
+
+
+async def reserve_stock_for_order_async(product_id: int, order_id: int, qty: int = 1) -> bool:
+    """Kunci/reservasi sejumlah `qty` unit stok untuk order secara async."""
+    if qty <= 0:
+        return False
+
+    async def _op(conn: aiosqlite.Connection) -> bool:
+        async with conn.execute("SELECT stock FROM products WHERE id = ?", (product_id,)) as cur:
+            prod = await cur.fetchone()
+        if not prod:
+            return False
+
+        if prod["stock"] == -1:
+            return True
+
+        async with conn.execute(
+            "SELECT id FROM product_stocks WHERE product_id = ? AND is_used = 0 ORDER BY id ASC LIMIT ?",
+            (product_id, qty),
+        ) as cur:
+            pool_items = list(await cur.fetchall())
+
+        if pool_items:
+            if len(pool_items) < qty:
+                return False
+            item_ids = [it["id"] for it in pool_items]
+            placeholders = ",".join("?" for _ in item_ids)
+            await conn.execute(
+                f"UPDATE product_stocks SET is_used = 2, order_id = ? WHERE id IN ({placeholders})",
+                [order_id] + item_ids,
+            )
+            await _sync_product_stock_count_locked(conn, product_id)
+            return True
+        if prod["stock"] >= qty:
+            await conn.execute(
+                "UPDATE products SET stock = stock - ? WHERE id = ? AND stock >= ?",
+                (qty, product_id, qty),
+            )
+            return True
+        return False
+
+    return await _run_write(_op)
+
+
+async def claim_reserved_stock_items_async(
+    product_id: int, order_id: int, qty: int = 1
+) -> list[str]:
+    """Klaim semua stok yang sudah di-reservasi untuk order ini secara async."""
+    async def _op(conn: aiosqlite.Connection) -> list[str]:
+        contents: list[str] = []
+        async with conn.execute(
+            "SELECT id, content FROM product_stocks WHERE order_id = ? AND is_used = 2 ORDER BY id ASC",
+            (order_id,),
+        ) as cur:
+            items = list(await cur.fetchall())
+
+        if items:
+            item_ids = [it["id"] for it in items]
+            placeholders = ",".join("?" for _ in item_ids)
+            await conn.execute(f"DELETE FROM product_stocks WHERE id IN ({placeholders})", item_ids)
+            contents = [it["content"] for it in items]
+        else:
+            async with conn.execute(
+                "SELECT id, content FROM product_stocks WHERE product_id = ? AND is_used = 0 ORDER BY id ASC LIMIT ?",
+                (product_id, qty),
+            ) as cur:
+                fallback_items = list(await cur.fetchall())
+            if fallback_items:
+                f_ids = [it["id"] for it in fallback_items]
+                placeholders = ",".join("?" for _ in f_ids)
+                await conn.execute(f"DELETE FROM product_stocks WHERE id IN ({placeholders})", f_ids)
+                contents = [it["content"] for it in fallback_items]
+
+        await _sync_product_stock_count_locked(conn, product_id)
+        return contents
+
+    return await _run_write(_op)
+
+
+async def claim_reserved_stock_item_async(product_id: int, order_id: int) -> str | None:
+    """Wrapper single-item untuk kompatibilitas secara async."""
+    items = await claim_reserved_stock_items_async(product_id, order_id, qty=1)
+    return items[0] if items else None
+
+
+async def release_order_stock_async(order_ref: str) -> None:
+    """Lepaskan / kembalikan stok yang di-reservasi jika order batal/gagal/kadaluarsa secara async."""
+    async def _op(conn: aiosqlite.Connection) -> None:
+        async with conn.execute(
+            "SELECT id, product_id, qty, status FROM orders WHERE order_ref = ?", (order_ref,)
+        ) as cur:
+            order = await cur.fetchone()
+        if not order:
+            return
+        if order["status"] in ("PAID", "COMPLETED"):
+            return
+
+        order_id = order["id"]
+        pid = order["product_id"]
+        qty = order["qty"] if ("qty" in order.keys() and order["qty"]) else 1
+
+        cursor = await conn.execute(
+            "UPDATE product_stocks SET is_used = 0, order_id = NULL WHERE order_id = ? AND is_used = 2",
+            (order_id,),
+        )
+        released_pool_count = cursor.rowcount
+
+        async with conn.execute("SELECT stock FROM products WHERE id = ?", (pid,)) as cur:
+            prod = await cur.fetchone()
+        if prod and prod["stock"] != -1 and released_pool_count == 0:
+            await conn.execute("UPDATE products SET stock = stock + ? WHERE id = ?", (qty, pid))
+
+        await _sync_product_stock_count_locked(conn, pid)
+
+    await _run_write(_op)
+
+
+async def sync_product_stock_count_async(product_id: int) -> int:
+    """Sinkronisasi kolom stock di tabel products secara async."""
+    async def _op(conn: aiosqlite.Connection) -> int:
+        return await _sync_product_stock_count_locked(conn, product_id)
+
+    return await _run_write(_op)
+
+
+async def sync_all_products_stock_async() -> None:
+    """Sinkronisasi stok semua produk aktif dalam satu transaksi async."""
+    async def _op(conn: aiosqlite.Connection) -> None:
+        async with conn.execute("SELECT id, stock FROM products WHERE is_active = 1") as cur:
+            prods = list(await cur.fetchall())
+        async with conn.execute(
+            """
+            SELECT product_id,
+                   SUM(CASE WHEN is_used = 0 THEN 1 ELSE 0 END) AS avail,
+                   COUNT(*) AS total
+            FROM product_stocks
+            GROUP BY product_id
+            """
+        ) as cur:
+            stock_rows = list(await cur.fetchall())
+
+        stock_map = {r["product_id"]: (r["avail"] or 0, r["total"] or 0) for r in stock_rows}
+        updates: list[tuple[int, int]] = []
+        for p in prods:
+            pid = p["id"]
+            avail, total = stock_map.get(pid, (0, 0))
+            if (p["stock"] != -1 or avail > 0 or total > 0) and p["stock"] != avail:
+                updates.append((avail, pid))
+        if updates:
+            await conn.executemany("UPDATE products SET stock = ? WHERE id = ?", updates)
+
+    await _run_write(_op)
+
+
+# ── Async Helper: Orders ──────────────────────────────────────────────────────
+
+async def create_order_async(
+    order_ref: str,
+    user_id: int,
+    product_id: int,
+    qty: int,
+    base_amount: int,
+) -> int:
+    """Buat order baru secara async dan kembalikan ID-nya."""
+    async def _op(conn: aiosqlite.Connection) -> int:
+        cursor = await conn.execute(
+            """
+            INSERT INTO orders (order_ref, user_id, product_id, qty, base_amount)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (order_ref, user_id, product_id, qty, base_amount),
+        )
+        return cursor.lastrowid  # type: ignore[return-value]
+
+    return await _run_write(_op)
+
+
+async def update_order_paykita_async(
+    order_ref: str,
+    paykita_id: str,
+    final_amount: int | None,
+    qris_data: str | None,
+    checkout_url: str | None,
+    payment_info: str,
+) -> None:
+    """Simpan data PayKita ke order secara async."""
+    async def _op(conn: aiosqlite.Connection) -> None:
+        await conn.execute(
+            """
+            UPDATE orders
+            SET paykita_id   = ?,
+                final_amount = ?,
+                qris_data    = ?,
+                checkout_url = ?,
+                payment_info = ?
+            WHERE order_ref = ?
+            """,
+            (paykita_id, final_amount, qris_data, checkout_url, payment_info, order_ref),
+        )
+
+    await _run_write(_op)
+
+
+async def update_order_status_async(order_ref: str, status: str) -> None:
+    """Perbarui status order secara async."""
+    now = datetime.now(timezone.utc).isoformat()
+
+    async def _op(conn: aiosqlite.Connection) -> None:
+        if status == "PAID":
+            await conn.execute(
+                "UPDATE orders SET status = ?, paid_at = ? WHERE order_ref = ?",
+                (status, now, order_ref),
+            )
+        elif status == "COMPLETED":
+            await conn.execute(
+                "UPDATE orders SET status = ?, completed_at = ? WHERE order_ref = ?",
+                (status, now, order_ref),
+            )
+        else:
+            await conn.execute(
+                "UPDATE orders SET status = ? WHERE order_ref = ?",
+                (status, order_ref),
+            )
+
+    await _run_write(_op)
+
+
+async def mark_order_processing_if_pending_async(order_ref: str) -> bool:
+    """Atomic idempotency guard secara async: klaim order PENDING menjadi PROCESSING."""
+    now = datetime.now(timezone.utc).isoformat()
+
+    async def _op(conn: aiosqlite.Connection) -> bool:
+        cursor = await conn.execute(
+            "UPDATE orders SET status = 'PROCESSING', paid_at = ? "
+            "WHERE order_ref = ? AND status = 'PENDING'",
+            (now, order_ref),
+        )
+        return cursor.rowcount > 0
+
+    return await _run_write(_op)
+
+
+async def get_user_pending_order_count_async(user_db_id: int) -> int:
+    """Hitung jumlah order PENDING milik user secara async."""
+    row = await _fetch_one(
+        "SELECT COUNT(*) AS cnt FROM orders WHERE user_id = ? AND status = 'PENDING'",
+        (user_db_id,),
+    )
+    return row["cnt"] if row else 0
+
+
+async def update_order_fulfillment_async(order_ref: str, fulfillment: str) -> None:
+    """Simpan hasil fulfillment ke order dan tandai COMPLETED secara async."""
+    now = datetime.now(timezone.utc).isoformat()
+
+    async def _op(conn: aiosqlite.Connection) -> None:
+        await conn.execute(
+            "UPDATE orders SET fulfillment = ?, status = 'COMPLETED', completed_at = ? WHERE order_ref = ?",
+            (fulfillment, now, order_ref),
+        )
+
+    await _run_write(_op)
+
+
+async def get_order_by_ref_async(order_ref: str) -> aiosqlite.Row | None:
+    """Ambil order berdasarkan order_ref secara async."""
+    return await _fetch_one("SELECT * FROM orders WHERE order_ref = ?", (order_ref,))
+
+
+async def get_order_by_paykita_id_async(paykita_id: str) -> aiosqlite.Row | None:
+    """Ambil order berdasarkan paykita_id secara async."""
+    return await _fetch_one("SELECT * FROM orders WHERE paykita_id = ?", (paykita_id,))
+
+
+async def update_order_telegram_msg_async(order_ref: str, chat_id: int, message_id: int) -> None:
+    """Simpan chat_id dan message_id pesan order Telegram secara async."""
+    async def _op(conn: aiosqlite.Connection) -> None:
+        await conn.execute(
+            "UPDATE orders SET chat_id = ?, message_id = ? WHERE order_ref = ?",
+            (chat_id, message_id, order_ref),
+        )
+
+    await _run_write(_op)
+
+
+async def get_pending_orders_with_msg_async() -> list[aiosqlite.Row]:
+    """Ambil order PENDING dengan paykita_id dan pesan Telegram secara async."""
+    return await _fetch_all(
+        """
+        SELECT * FROM orders
+        WHERE status = 'PENDING'
+          AND paykita_id IS NOT NULL
+          AND chat_id IS NOT NULL
+          AND message_id IS NOT NULL
+        ORDER BY created_at DESC
+        """
+    )
+
+
+async def get_user_orders_async(user_db_id: int, limit: int = 10) -> list[aiosqlite.Row]:
+    """Ambil daftar order terbaru milik pengguna secara async."""
+    return await _fetch_all(
+        """
+        SELECT o.*, p.name AS product_name
+        FROM orders o
+        JOIN products p ON o.product_id = p.id
+        WHERE o.user_id = ?
+        ORDER BY o.created_at DESC
+        LIMIT ?
+        """,
+        (user_db_id, limit),
+    )
+
+
+# ── Async Helper: Persistent Admin State ─────────────────────────────────────
+
+async def set_admin_state_async(telegram_id: int, state: str, data: dict | None = None) -> None:
+    """Simpan state admin ke database secara async."""
+    now = datetime.now(timezone.utc).isoformat()
+    data_json = json.dumps(data) if data else "{}"
+
+    async def _op(conn: aiosqlite.Connection) -> None:
+        await conn.execute(
+            """
+            INSERT INTO admin_states (telegram_id, state, data, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(telegram_id) DO UPDATE SET state = excluded.state, data = excluded.data, updated_at = excluded.updated_at
+            """,
+            (telegram_id, state, data_json, now),
+        )
+
+    await _run_write(_op)
+
+
+async def get_admin_state_async(telegram_id: int) -> tuple[str, dict]:
+    """Ambil state admin yang aktif dari database secara async."""
+    row = await _fetch_one(
+        "SELECT state, data FROM admin_states WHERE telegram_id = ?", (telegram_id,)
+    )
+    if row:
+        try:
+            data = json.loads(row["data"]) if row["data"] else {}
+        except Exception:
+            data = {}
+        return row["state"], data
+    return "", {}
+
+
+async def clear_admin_state_async(telegram_id: int) -> None:
+    """Hapus state admin dari database secara async."""
+    async def _op(conn: aiosqlite.Connection) -> None:
+        await conn.execute("DELETE FROM admin_states WHERE telegram_id = ?", (telegram_id,))
+
+    await _run_write(_op)
