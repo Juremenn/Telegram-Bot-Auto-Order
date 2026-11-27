@@ -1,0 +1,126 @@
+import asyncio
+import unittest
+
+from telegram.error import RetryAfter
+
+from outbound import PriorityOutboundLimiter
+
+
+class TestPriorityOutboundLimiter(unittest.IsolatedAsyncioTestCase):
+    async def test_high_priority_executes_before_low_priority(self) -> None:
+        limiter = PriorityOutboundLimiter(broadcast_rate=20.0, max_concurrency=1)
+        await limiter.start()
+        try:
+            execution_order: list[str] = []
+            first_started = asyncio.Event()
+            release_first = asyncio.Event()
+
+            async def first_low() -> str:
+                execution_order.append("low-0")
+                first_started.set()
+                await release_first.wait()
+                return "low-0"
+
+            def make_task(label: str):
+                async def _coro() -> str:
+                    execution_order.append(label)
+                    return label
+
+                return _coro
+
+            low_tasks = [asyncio.create_task(limiter.run(priority=1, coro_factory=first_low))]
+            await first_started.wait()
+
+            for idx in range(1, 5):
+                low_tasks.append(
+                    asyncio.create_task(limiter.run(priority=1, coro_factory=make_task(f"low-{idx}")))
+                )
+
+            high_task = asyncio.create_task(limiter.run(priority=0, coro_factory=make_task("high")))
+            await asyncio.sleep(0)
+
+            release_first.set()
+            results = await asyncio.gather(*low_tasks, high_task)
+
+            self.assertEqual(results[-1], "high")
+            self.assertEqual(execution_order[0], "low-0")
+            self.assertEqual(execution_order[1], "high")
+            self.assertEqual(execution_order[2:], ["low-1", "low-2", "low-3", "low-4"])
+        finally:
+            await limiter.stop()
+
+    async def test_retry_after_triggers_backoff_and_reduces_rate(self) -> None:
+        limiter = PriorityOutboundLimiter(broadcast_rate=20.0, min_rate=5.0, max_rate=26.0)
+        initial_rate = limiter.current_broadcast_rate
+        await limiter.start()
+        try:
+            attempts = 0
+
+            async def flaky_send() -> str:
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    raise RetryAfter(0.05)
+                return "ok"
+
+            result = await limiter.run(priority=1, coro_factory=flaky_send, retry_on_flood=True)
+
+            self.assertEqual(result, "ok")
+            self.assertEqual(attempts, 2)
+            self.assertLess(limiter.current_broadcast_rate, initial_rate)
+            self.assertGreaterEqual(limiter.current_broadcast_rate, 5.0)
+        finally:
+            await limiter.stop()
+
+    async def test_aimd_recovers_rate_on_success(self) -> None:
+        limiter = PriorityOutboundLimiter(broadcast_rate=24.5, min_rate=5.0, max_rate=25.0)
+        await limiter.start()
+        try:
+            async def ok_send() -> str:
+                return "ok"
+
+            await limiter.run(priority=1, coro_factory=ok_send)
+            after_one = limiter.current_broadcast_rate
+            self.assertGreater(after_one, 24.5)
+            self.assertLessEqual(after_one, 25.0)
+
+            for _ in range(5):
+                await limiter.run(priority=1, coro_factory=ok_send)
+
+            self.assertEqual(limiter.current_broadcast_rate, 25.0)
+        finally:
+            await limiter.stop()
+
+    async def test_stop_cancels_queued_futures_cleanly(self) -> None:
+        limiter = PriorityOutboundLimiter(broadcast_rate=1.0, max_concurrency=1)
+        await limiter.start()
+
+        first_started = asyncio.Event()
+        never_set = asyncio.Event()
+
+        async def blocking_low() -> str:
+            first_started.set()
+            await never_set.wait()
+            return "never"
+
+        async def queued_low() -> str:
+            return "queued"
+
+        t0 = asyncio.create_task(limiter.run(priority=1, coro_factory=blocking_low))
+        await first_started.wait()
+        queued = [asyncio.create_task(limiter.run(priority=1, coro_factory=queued_low)) for _ in range(3)]
+        await asyncio.sleep(0)
+
+        await asyncio.wait_for(limiter.stop(), timeout=1.0)
+        await asyncio.wait_for(limiter.stop(), timeout=1.0)  # idempotent stop
+
+        outcomes = await asyncio.wait_for(
+            asyncio.gather(t0, *queued, return_exceptions=True),
+            timeout=1.0,
+        )
+        for outcome in outcomes:
+            self.assertIsInstance(outcome, asyncio.CancelledError)
+
+
+if __name__ == "__main__":
+    unittest.main()
