@@ -14,7 +14,7 @@ import json
 import logging
 from datetime import datetime, timezone
 from contextlib import contextmanager
-from typing import Any, Awaitable, Callable, Generator, TypeVar
+from typing import Any, Awaitable, Callable, Generator, Iterable, Sequence, TypeVar
 
 import aiosqlite
 
@@ -86,10 +86,18 @@ async def get_async_conn() -> aiosqlite.Connection:
             os.makedirs(db_dir, exist_ok=True)
 
         conn = await aiosqlite.connect(config.DB_PATH, timeout=10.0)
-        conn.row_factory = aiosqlite.Row
-        for pragma in _ASYNC_PRAGMAS:
-            await conn.execute(pragma)
-        await conn.commit()
+        try:
+            conn.row_factory = aiosqlite.Row
+            for pragma in _ASYNC_PRAGMAS:
+                async with conn.execute(pragma):
+                    pass
+            await conn.commit()
+        except BaseException:
+            try:
+                await conn.close()
+            except BaseException:
+                pass
+            raise
 
         _async_conn = conn
         _async_conn_loop = loop
@@ -130,6 +138,26 @@ async def _fetch_all(sql: str, params: tuple[Any, ...] = ()) -> list[aiosqlite.R
         return list(await cur.fetchall())
 
 
+async def _exec_write(
+    conn: aiosqlite.Connection,
+    sql: str,
+    params: Sequence[Any] | tuple[Any, ...] = (),
+) -> tuple[int, int]:
+    """Jalankan DML tunggal dan tutup cursor secara deterministik; kembalikan (lastrowid, rowcount)."""
+    async with conn.execute(sql, params) as cur:
+        return (cur.lastrowid or 0), cur.rowcount
+
+
+async def _exec_write_many(
+    conn: aiosqlite.Connection,
+    sql: str,
+    seq_of_params: Iterable[Sequence[Any]],
+) -> int:
+    """Jalankan executemany dan tutup cursor secara deterministik; kembalikan rowcount."""
+    async with conn.executemany(sql, seq_of_params) as cur:
+        return cur.rowcount
+
+
 async def _run_write(fn: Callable[[aiosqlite.Connection], Awaitable[T]]) -> T:
     """Jalankan operasi tulis DB di bawah _write_lock dengan commit/rollback eksplisit."""
     async with _get_write_lock():
@@ -138,8 +166,11 @@ async def _run_write(fn: Callable[[aiosqlite.Connection], Awaitable[T]]) -> T:
             result = await fn(conn)
             await conn.commit()
             return result
-        except Exception:
-            await conn.rollback()
+        except BaseException:
+            try:
+                await asyncio.shield(conn.rollback())
+            except BaseException:
+                pass
             raise
 
 
@@ -919,7 +950,8 @@ def clear_admin_state(telegram_id: int) -> None:
 async def upsert_user_async(telegram_id: int, username: str | None, full_name: str) -> None:
     """Simpan atau perbarui data pengguna secara async."""
     async def _op(conn: aiosqlite.Connection) -> None:
-        await conn.execute(
+        await _exec_write(
+            conn,
             """
             INSERT INTO users (telegram_id, username, full_name)
             VALUES (?, ?, ?)
@@ -992,14 +1024,15 @@ async def add_product_async(
 ) -> int:
     """Tambah produk baru ke katalog secara async."""
     async def _op(conn: aiosqlite.Connection) -> int:
-        cursor = await conn.execute(
+        lastrowid, _ = await _exec_write(
+            conn,
             """
             INSERT INTO products (name, description, price, stock, delivery_content, is_active)
             VALUES (?, ?, ?, ?, ?, 1)
             """,
             (name, description, price, stock, delivery_content),
         )
-        return cursor.lastrowid  # type: ignore[return-value]
+        return lastrowid
 
     return await _run_write(_op)
 
@@ -1015,7 +1048,9 @@ async def _update_product_column_async(product_id: int, column: str, value: Any)
         raise ValueError(f"Unsupported product column: {column}")
 
     async def _op(conn: aiosqlite.Connection) -> None:
-        await conn.execute(f"UPDATE products SET {column} = ? WHERE id = ?", (value, product_id))
+        await _exec_write(
+            conn, f"UPDATE products SET {column} = ? WHERE id = ?", (value, product_id)
+        )
 
     await _run_write(_op)
 
@@ -1057,7 +1092,9 @@ async def adjust_product_stock_async(product_id: int, delta: int) -> int | None:
             new_stock = max(0, delta) if delta > 0 else 0
         else:
             new_stock = max(0, current + delta)
-        await conn.execute("UPDATE products SET stock = ? WHERE id = ?", (new_stock, product_id))
+        await _exec_write(
+            conn, "UPDATE products SET stock = ? WHERE id = ?", (new_stock, product_id)
+        )
         return new_stock
 
     return await _run_write(_op)
@@ -1073,10 +1110,14 @@ async def delete_product_async(product_id: int) -> None:
         orders_cnt = row["cnt"] if row else 0
 
         if orders_cnt > 0:
-            await conn.execute("UPDATE products SET is_active = 0 WHERE id = ?", (product_id,))
+            await _exec_write(
+                conn, "UPDATE products SET is_active = 0 WHERE id = ?", (product_id,)
+            )
         else:
-            await conn.execute("DELETE FROM product_stocks WHERE product_id = ?", (product_id,))
-            await conn.execute("DELETE FROM products WHERE id = ?", (product_id,))
+            await _exec_write(
+                conn, "DELETE FROM product_stocks WHERE product_id = ?", (product_id,)
+            )
+            await _exec_write(conn, "DELETE FROM products WHERE id = ?", (product_id,))
 
     await _run_write(_op)
 
@@ -1098,7 +1139,7 @@ async def _sync_product_stock_count_locked(conn: aiosqlite.Connection, product_i
     avail = avail_row["avail"] if avail_row else 0
 
     if prod["stock"] != -1 or avail > 0:
-        await conn.execute("UPDATE products SET stock = ? WHERE id = ?", (avail, product_id))
+        await _exec_write(conn, "UPDATE products SET stock = ? WHERE id = ?", (avail, product_id))
         return avail
     return -1
 
@@ -1110,7 +1151,8 @@ async def add_stock_items_async(product_id: int, items: list[str]) -> int:
         return 0
 
     async def _op(conn: aiosqlite.Connection) -> int:
-        await conn.executemany(
+        await _exec_write_many(
+            conn,
             "INSERT INTO product_stocks (product_id, content, is_used) VALUES (?, ?, 0)",
             [(product_id, it) for it in clean_items],
         )
@@ -1144,7 +1186,9 @@ async def get_stock_item_async(stock_id: int) -> aiosqlite.Row | None:
 async def update_stock_item_content_async(stock_id: int, content: str) -> None:
     """Edit isi pesan info akun pada stok tertentu secara async."""
     async def _op(conn: aiosqlite.Connection) -> None:
-        await conn.execute("UPDATE product_stocks SET content = ? WHERE id = ?", (content, stock_id))
+        await _exec_write(
+            conn, "UPDATE product_stocks SET content = ? WHERE id = ?", (content, stock_id)
+        )
 
     await _run_write(_op)
 
@@ -1158,7 +1202,7 @@ async def delete_stock_item_async(stock_id: int) -> None:
             row = await cur.fetchone()
         if row:
             product_id = row["product_id"]
-            await conn.execute("DELETE FROM product_stocks WHERE id = ?", (stock_id,))
+            await _exec_write(conn, "DELETE FROM product_stocks WHERE id = ?", (stock_id,))
             await _sync_product_stock_count_locked(conn, product_id)
 
     await _run_write(_op)
@@ -1173,7 +1217,7 @@ async def claim_stock_item_async(product_id: int, order_id: int | None = None) -
         ) as cur:
             item = await cur.fetchone()
         if item:
-            await conn.execute("DELETE FROM product_stocks WHERE id = ?", (item["id"],))
+            await _exec_write(conn, "DELETE FROM product_stocks WHERE id = ?", (item["id"],))
             content = item["content"]
         else:
             content = None
@@ -1208,14 +1252,16 @@ async def reserve_stock_for_order_async(product_id: int, order_id: int, qty: int
                 return False
             item_ids = [it["id"] for it in pool_items]
             placeholders = ",".join("?" for _ in item_ids)
-            await conn.execute(
+            await _exec_write(
+                conn,
                 f"UPDATE product_stocks SET is_used = 2, order_id = ? WHERE id IN ({placeholders})",
                 [order_id] + item_ids,
             )
             await _sync_product_stock_count_locked(conn, product_id)
             return True
         if prod["stock"] >= qty:
-            await conn.execute(
+            await _exec_write(
+                conn,
                 "UPDATE products SET stock = stock - ? WHERE id = ? AND stock >= ?",
                 (qty, product_id, qty),
             )
@@ -1240,7 +1286,9 @@ async def claim_reserved_stock_items_async(
         if items:
             item_ids = [it["id"] for it in items]
             placeholders = ",".join("?" for _ in item_ids)
-            await conn.execute(f"DELETE FROM product_stocks WHERE id IN ({placeholders})", item_ids)
+            await _exec_write(
+                conn, f"DELETE FROM product_stocks WHERE id IN ({placeholders})", item_ids
+            )
             contents = [it["content"] for it in items]
         else:
             async with conn.execute(
@@ -1251,7 +1299,9 @@ async def claim_reserved_stock_items_async(
             if fallback_items:
                 f_ids = [it["id"] for it in fallback_items]
                 placeholders = ",".join("?" for _ in f_ids)
-                await conn.execute(f"DELETE FROM product_stocks WHERE id IN ({placeholders})", f_ids)
+                await _exec_write(
+                    conn, f"DELETE FROM product_stocks WHERE id IN ({placeholders})", f_ids
+                )
                 contents = [it["content"] for it in fallback_items]
 
         await _sync_product_stock_count_locked(conn, product_id)
@@ -1282,16 +1332,18 @@ async def release_order_stock_async(order_ref: str) -> None:
         pid = order["product_id"]
         qty = order["qty"] if ("qty" in order.keys() and order["qty"]) else 1
 
-        cursor = await conn.execute(
+        _, released_pool_count = await _exec_write(
+            conn,
             "UPDATE product_stocks SET is_used = 0, order_id = NULL WHERE order_id = ? AND is_used = 2",
             (order_id,),
         )
-        released_pool_count = cursor.rowcount
 
         async with conn.execute("SELECT stock FROM products WHERE id = ?", (pid,)) as cur:
             prod = await cur.fetchone()
         if prod and prod["stock"] != -1 and released_pool_count == 0:
-            await conn.execute("UPDATE products SET stock = stock + ? WHERE id = ?", (qty, pid))
+            await _exec_write(
+                conn, "UPDATE products SET stock = stock + ? WHERE id = ?", (qty, pid)
+            )
 
         await _sync_product_stock_count_locked(conn, pid)
 
@@ -1330,7 +1382,7 @@ async def sync_all_products_stock_async() -> None:
             if (p["stock"] != -1 or avail > 0 or total > 0) and p["stock"] != avail:
                 updates.append((avail, pid))
         if updates:
-            await conn.executemany("UPDATE products SET stock = ? WHERE id = ?", updates)
+            await _exec_write_many(conn, "UPDATE products SET stock = ? WHERE id = ?", updates)
 
     await _run_write(_op)
 
@@ -1346,14 +1398,15 @@ async def create_order_async(
 ) -> int:
     """Buat order baru secara async dan kembalikan ID-nya."""
     async def _op(conn: aiosqlite.Connection) -> int:
-        cursor = await conn.execute(
+        lastrowid, _ = await _exec_write(
+            conn,
             """
             INSERT INTO orders (order_ref, user_id, product_id, qty, base_amount)
             VALUES (?, ?, ?, ?, ?)
             """,
             (order_ref, user_id, product_id, qty, base_amount),
         )
-        return cursor.lastrowid  # type: ignore[return-value]
+        return lastrowid
 
     return await _run_write(_op)
 
@@ -1368,7 +1421,8 @@ async def update_order_paykita_async(
 ) -> None:
     """Simpan data PayKita ke order secara async."""
     async def _op(conn: aiosqlite.Connection) -> None:
-        await conn.execute(
+        await _exec_write(
+            conn,
             """
             UPDATE orders
             SET paykita_id   = ?,
@@ -1390,17 +1444,20 @@ async def update_order_status_async(order_ref: str, status: str) -> None:
 
     async def _op(conn: aiosqlite.Connection) -> None:
         if status == "PAID":
-            await conn.execute(
+            await _exec_write(
+                conn,
                 "UPDATE orders SET status = ?, paid_at = ? WHERE order_ref = ?",
                 (status, now, order_ref),
             )
         elif status == "COMPLETED":
-            await conn.execute(
+            await _exec_write(
+                conn,
                 "UPDATE orders SET status = ?, completed_at = ? WHERE order_ref = ?",
                 (status, now, order_ref),
             )
         else:
-            await conn.execute(
+            await _exec_write(
+                conn,
                 "UPDATE orders SET status = ? WHERE order_ref = ?",
                 (status, order_ref),
             )
@@ -1413,12 +1470,13 @@ async def mark_order_processing_if_pending_async(order_ref: str) -> bool:
     now = datetime.now(timezone.utc).isoformat()
 
     async def _op(conn: aiosqlite.Connection) -> bool:
-        cursor = await conn.execute(
+        _, rowcount = await _exec_write(
+            conn,
             "UPDATE orders SET status = 'PROCESSING', paid_at = ? "
             "WHERE order_ref = ? AND status = 'PENDING'",
             (now, order_ref),
         )
-        return cursor.rowcount > 0
+        return rowcount > 0
 
     return await _run_write(_op)
 
@@ -1437,7 +1495,8 @@ async def update_order_fulfillment_async(order_ref: str, fulfillment: str) -> No
     now = datetime.now(timezone.utc).isoformat()
 
     async def _op(conn: aiosqlite.Connection) -> None:
-        await conn.execute(
+        await _exec_write(
+            conn,
             "UPDATE orders SET fulfillment = ?, status = 'COMPLETED', completed_at = ? WHERE order_ref = ?",
             (fulfillment, now, order_ref),
         )
@@ -1458,7 +1517,8 @@ async def get_order_by_paykita_id_async(paykita_id: str) -> aiosqlite.Row | None
 async def update_order_telegram_msg_async(order_ref: str, chat_id: int, message_id: int) -> None:
     """Simpan chat_id dan message_id pesan order Telegram secara async."""
     async def _op(conn: aiosqlite.Connection) -> None:
-        await conn.execute(
+        await _exec_write(
+            conn,
             "UPDATE orders SET chat_id = ?, message_id = ? WHERE order_ref = ?",
             (chat_id, message_id, order_ref),
         )
@@ -1503,7 +1563,8 @@ async def set_admin_state_async(telegram_id: int, state: str, data: dict | None 
     data_json = json.dumps(data) if data else "{}"
 
     async def _op(conn: aiosqlite.Connection) -> None:
-        await conn.execute(
+        await _exec_write(
+            conn,
             """
             INSERT INTO admin_states (telegram_id, state, data, updated_at)
             VALUES (?, ?, ?, ?)
@@ -1532,6 +1593,6 @@ async def get_admin_state_async(telegram_id: int) -> tuple[str, dict]:
 async def clear_admin_state_async(telegram_id: int) -> None:
     """Hapus state admin dari database secara async."""
     async def _op(conn: aiosqlite.Connection) -> None:
-        await conn.execute("DELETE FROM admin_states WHERE telegram_id = ?", (telegram_id,))
+        await _exec_write(conn, "DELETE FROM admin_states WHERE telegram_id = ?", (telegram_id,))
 
     await _run_write(_op)

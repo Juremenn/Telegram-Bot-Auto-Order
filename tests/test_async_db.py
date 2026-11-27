@@ -31,12 +31,49 @@ class TestAsyncDatabase(unittest.IsolatedAsyncioTestCase):
             fk = (await cur.fetchone())[0]
         async with conn.execute("PRAGMA busy_timeout") as cur:
             busy_timeout = (await cur.fetchone())[0]
+        async with conn.execute("PRAGMA mmap_size") as cur:
+            mmap_size = (await cur.fetchone())[0]
+        async with conn.execute("PRAGMA cache_size") as cur:
+            cache_size = (await cur.fetchone())[0]
 
         self.assertEqual(str(jm).lower(), "wal")
         self.assertEqual(int(sync), 1)          # NORMAL = 1
         self.assertEqual(int(temp_store), 2)    # MEMORY = 2
         self.assertEqual(int(fk), 1)
         self.assertEqual(int(busy_timeout), 5000)
+        self.assertEqual(int(mmap_size), 67108864)
+        self.assertEqual(int(cache_size), -16000)
+
+    async def test_run_write_rolls_back_on_exception_and_cancelled_error(self) -> None:
+        async def fail_with_exception(conn) -> None:
+            await db._exec_write(
+                conn,
+                "INSERT INTO users (telegram_id, username, full_name) VALUES (?, ?, ?)",
+                (70001, "fail_exc", "Fail Exc"),
+            )
+            raise RuntimeError("boom")
+
+        with self.assertRaises(RuntimeError):
+            await db._run_write(fail_with_exception)
+        self.assertEqual(await db.get_user_count_async(), 0)
+
+        async def fail_with_cancel(conn) -> None:
+            await db._exec_write(
+                conn,
+                "INSERT INTO users (telegram_id, username, full_name) VALUES (?, ?, ?)",
+                (70002, "fail_cancel", "Fail Cancel"),
+            )
+            raise asyncio.CancelledError()
+
+        with self.assertRaises(asyncio.CancelledError):
+            await db._run_write(fail_with_cancel)
+        self.assertEqual(await db.get_user_count_async(), 0)
+
+        await db.upsert_user_async(70003, "clean_user", "Clean User")
+        self.assertEqual(await db.get_user_count_async(), 1)
+        self.assertIsNone(await db.get_user_db_id_async(70001))
+        self.assertIsNone(await db.get_user_db_id_async(70002))
+        self.assertIsNotNone(await db.get_user_db_id_async(70003))
 
     async def test_persistent_connection_reused_within_loop(self) -> None:
         conn1 = await db.get_async_conn()
