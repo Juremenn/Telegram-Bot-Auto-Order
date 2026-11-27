@@ -10,7 +10,7 @@ from telegram.error import BadRequest, Forbidden
 import bot
 import config
 import database as db
-from broadcaster import BroadcastManager
+from broadcaster import BroadcastAlreadyRunningError, BroadcastManager
 from outbound import PriorityOutboundLimiter
 
 
@@ -194,6 +194,105 @@ class TestBroadcastManager(unittest.IsolatedAsyncioTestCase):
             await mgr.stop()
             bot._broadcast_manager = orig_mgr
             bot._outbound_limiter = orig_limiter
+
+    async def test_concurrent_enqueue_raises_already_running_error(self) -> None:
+        for uid in (401, 402):
+            await db.upsert_user_async(uid, f"user_{uid}", f"User {uid}")
+
+        release_send = asyncio.Event()
+
+        async def slow_send(kwargs: dict):
+            if kwargs["chat_id"] in {401, 402}:
+                await release_send.wait()
+            return SimpleNamespace(chat_id=kwargs["chat_id"], message_id=1)
+
+        fake_bot = _FakeBot(slow_send)
+        mgr = BroadcastManager(bot=fake_bot, limiter=self.limiter, checkpoint_interval=2)
+        try:
+            results = await asyncio.gather(
+                mgr.enqueue_and_start(admin_id=config.ADMIN_TELEGRAM_ID, text="First"),
+                mgr.enqueue_and_start(admin_id=config.ADMIN_TELEGRAM_ID, text="Second"),
+                return_exceptions=True,
+            )
+            job_ids = [r for r in results if isinstance(r, int)]
+            errors = [r for r in results if isinstance(r, BroadcastAlreadyRunningError)]
+            self.assertEqual(len(job_ids), 1)
+            self.assertEqual(len(errors), 1)
+
+            running_jobs = await db.get_running_broadcast_jobs_async()
+            self.assertEqual(len(running_jobs), 1)
+
+            release_send.set()
+            await asyncio.wait_for(mgr.wait_current_job(), timeout=1.0)
+        finally:
+            release_send.set()
+            await mgr.stop()
+
+    async def test_stop_flushes_checkpoint_on_cancellation(self) -> None:
+        for uid in (501, 502, 503, 504):
+            await db.upsert_user_async(uid, f"user_{uid}", f"User {uid}")
+
+        second_chunk_started = asyncio.Event()
+        never_release = asyncio.Event()
+
+        async def fake_send(kwargs: dict):
+            chat_id = kwargs["chat_id"]
+            if chat_id in {503, 504}:
+                second_chunk_started.set()
+                await never_release.wait()
+            return SimpleNamespace(chat_id=chat_id, message_id=1)
+
+        fake_bot = _FakeBot(fake_send)
+        mgr = BroadcastManager(
+            bot=fake_bot,
+            limiter=self.limiter,
+            checkpoint_interval=10,
+            chunk_size=2,
+        )
+        job_id = await mgr.enqueue_and_start(admin_id=config.ADMIN_TELEGRAM_ID, text="Interruptible")
+        await asyncio.wait_for(second_chunk_started.wait(), timeout=1.0)
+        await mgr.stop()
+
+        job = await db.get_broadcast_job_async(job_id)
+        self.assertIsNotNone(job)
+        self.assertEqual(job["status"], "RUNNING")
+        self.assertEqual(job["sent_count"], 2)
+        user_502_id = await db.get_user_db_id_async(502)
+        self.assertEqual(job["last_user_id"], user_502_id)
+
+    async def test_bad_request_inactive_and_generic_do_not_retry_plain_text(self) -> None:
+        for uid in (601, 602, 603):
+            await db.upsert_user_async(uid, f"user_{uid}", f"User {uid}")
+
+        async def fake_send(kwargs: dict):
+            chat_id = kwargs["chat_id"]
+            if chat_id == 601:
+                raise BadRequest("Bad Request: chat not found")
+            if chat_id == 602:
+                raise BadRequest("Bad Request: user is deactivated")
+            if chat_id == 603:
+                raise BadRequest("Bad Request: message is too long")
+            return SimpleNamespace(chat_id=chat_id, message_id=1)
+
+        fake_bot = _FakeBot(fake_send)
+        mgr = BroadcastManager(bot=fake_bot, limiter=self.limiter, checkpoint_interval=3)
+        try:
+            job_id = await mgr.enqueue_and_start(admin_id=config.ADMIN_TELEGRAM_ID, text="Test")
+            await mgr.wait_current_job()
+        finally:
+            await mgr.stop()
+
+        job = await db.get_broadcast_job_async(job_id)
+        self.assertIsNotNone(job)
+        self.assertEqual(job["status"], "COMPLETED")
+        self.assertEqual(job["sent_count"], 0)
+        self.assertEqual(job["fail_count"], 3)
+
+        for uid in (601, 602, 603):
+            self.assertEqual(len([c for c in fake_bot.calls if c["chat_id"] == uid]), 1)
+
+        active_users = await db.get_all_active_users_async()
+        self.assertEqual([u["telegram_id"] for u in active_users], [603])
 
 
 if __name__ == "__main__":

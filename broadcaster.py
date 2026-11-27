@@ -42,6 +42,7 @@ class BroadcastManager:
         self._progress_interval = max(0.5, float(progress_interval))
         self._active_task: asyncio.Task[None] | None = None
         self._active_job_id: int | None = None
+        self._start_lock = asyncio.Lock()
 
     @property
     def is_running(self) -> bool:
@@ -59,38 +60,40 @@ class BroadcastManager:
         status_message_id: int | None = None,
     ) -> int:
         """Persist a RUNNING broadcast job and launch it in the background."""
-        if self.is_running:
-            raise BroadcastAlreadyRunningError("Broadcast sebelumnya masih berjalan.")
+        async with self._start_lock:
+            if self.is_running:
+                raise BroadcastAlreadyRunningError("Broadcast sebelumnya masih berjalan.")
 
-        total_users = await db.get_active_user_count_async()
-        job_id = await db.create_broadcast_job_async(admin_id, text, total_users)
-        self._active_job_id = job_id
-        self._active_task = asyncio.create_task(
-            self._run_job(job_id, status_chat_id, status_message_id)
-        )
-        return job_id
+            total_users = await db.get_active_user_count_async()
+            job_id = await db.create_broadcast_job_async(admin_id, text, total_users)
+            self._active_job_id = job_id
+            self._active_task = asyncio.create_task(
+                self._run_job(job_id, status_chat_id, status_message_id)
+            )
+            return job_id
 
     async def resume_pending_jobs(self) -> int | None:
         """Resume interrupted RUNNING broadcast jobs after a bot restart."""
-        if self.is_running:
-            return self._active_job_id
+        async with self._start_lock:
+            if self.is_running:
+                return self._active_job_id
 
-        running_jobs = await db.get_running_broadcast_jobs_async()
-        if not running_jobs:
-            return None
+            running_jobs = await db.get_running_broadcast_jobs_async()
+            if not running_jobs:
+                return None
 
-        # Mark older stale RUNNING jobs as CANCELLED and resume the latest one.
-        for stale in running_jobs[:-1]:
-            await db.finish_broadcast_job_async(
-                int(stale["id"]),
-                status="CANCELLED",
-            )
+            # Mark older stale RUNNING jobs as CANCELLED and resume the latest one.
+            for stale in running_jobs[:-1]:
+                await db.finish_broadcast_job_async(
+                    int(stale["id"]),
+                    status="CANCELLED",
+                )
 
-        latest = running_jobs[-1]
-        job_id = int(latest["id"])
-        self._active_job_id = job_id
-        self._active_task = asyncio.create_task(self._run_job(job_id, None, None))
-        return job_id
+            latest = running_jobs[-1]
+            job_id = int(latest["id"])
+            self._active_job_id = job_id
+            self._active_task = asyncio.create_task(self._run_job(job_id, None, None))
+            return job_id
 
     async def wait_current_job(self) -> None:
         """Wait for the currently active broadcast job task to finish."""
@@ -232,26 +235,32 @@ class BroadcastManager:
         status_chat_id: int | None,
         status_message_id: int | None,
     ) -> None:
-        job = await db.get_broadcast_job_async(job_id)
-        if not job or job["status"] != "RUNNING":
-            return
-
-        admin_id = int(job["admin_id"])
-        message_text = job["message_text"]
-        total_users = int(job["total_users"] or 0)
-        last_user_id = int(job["last_user_id"] or 0)
-        sent_count = int(job["sent_count"] or 0)
-        fail_count = int(job["fail_count"] or 0)
-
-        users = await db.get_all_active_users_async(after_user_id=last_user_id)
-        effective_chunk = max(1, min(self._chunk_size, self._checkpoint_interval))
+        job_loaded = False
+        last_user_id = 0
+        sent_count = 0
+        fail_count = 0
         inactive_tg_ids: list[int] = []
-        processed_since_flush = 0
-
-        loop = asyncio.get_running_loop()
-        last_progress_at = loop.time()
 
         try:
+            job = await db.get_broadcast_job_async(job_id)
+            if not job or job["status"] != "RUNNING":
+                return
+
+            admin_id = int(job["admin_id"])
+            message_text = job["message_text"]
+            total_users = int(job["total_users"] or 0)
+            last_user_id = int(job["last_user_id"] or 0)
+            sent_count = int(job["sent_count"] or 0)
+            fail_count = int(job["fail_count"] or 0)
+            job_loaded = True
+
+            users = await db.get_all_active_users_async(after_user_id=last_user_id)
+            effective_chunk = max(1, min(self._chunk_size, self._checkpoint_interval))
+            processed_since_flush = 0
+
+            loop = asyncio.get_running_loop()
+            last_progress_at = loop.time()
+
             for idx in range(0, len(users), effective_chunk):
                 chunk = users[idx : idx + effective_chunk]
                 results = await asyncio.gather(
@@ -307,19 +316,37 @@ class BroadcastManager:
             )
             await self._send_final_report(admin_id, sent_count, fail_count, total_users)
         except asyncio.CancelledError:
-            try:
-                await asyncio.shield(
-                    self._flush_checkpoint(
+            if job_loaded:
+                try:
+                    await self._flush_checkpoint(
                         job_id,
                         last_user_id,
                         sent_count,
                         fail_count,
                         inactive_tg_ids,
                     )
-                )
-            except Exception:
-                logger.warning("Gagal menyimpan checkpoint broadcast saat shutdown (job_id=%s)", job_id)
+                except Exception:
+                    logger.warning(
+                        "Gagal menyimpan checkpoint broadcast saat shutdown (job_id=%s)",
+                        job_id,
+                    )
             raise
+        except Exception:
+            logger.exception("Broadcast job %s gagal dengan error tak terduga", job_id)
+            if job_loaded:
+                try:
+                    await self._flush_checkpoint(
+                        job_id,
+                        last_user_id,
+                        sent_count,
+                        fail_count,
+                        inactive_tg_ids,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Gagal menyimpan checkpoint broadcast setelah error (job_id=%s)",
+                        job_id,
+                    )
         finally:
             if self._active_job_id == job_id:
                 self._active_job_id = None

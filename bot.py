@@ -1665,11 +1665,11 @@ async def _handle_admin_broadcast_send(update: Update, context: ContextTypes.DEF
     context.user_data.pop("broadcast_text", None)
     await db.clear_admin_state_async(user.id)
 
+    if _outbound_limiter is None:
+        _outbound_limiter = PriorityOutboundLimiter()
     if _broadcast_manager is None:
-        if _outbound_limiter is None:
-            _outbound_limiter = PriorityOutboundLimiter()
-            await _outbound_limiter.start()
         _broadcast_manager = BroadcastManager(bot=context.bot, limiter=_outbound_limiter)
+    await _outbound_limiter.start()
 
     total_users = await db.get_active_user_count_async()
 
