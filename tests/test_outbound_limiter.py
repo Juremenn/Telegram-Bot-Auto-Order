@@ -1,4 +1,5 @@
 import asyncio
+from datetime import timedelta
 import unittest
 
 from telegram.error import RetryAfter
@@ -120,6 +121,62 @@ class TestPriorityOutboundLimiter(unittest.IsolatedAsyncioTestCase):
         )
         for outcome in outcomes:
             self.assertIsInstance(outcome, asyncio.CancelledError)
+
+    async def test_high_priority_interrupts_slow_low_token_bucket_wait(self) -> None:
+        limiter = PriorityOutboundLimiter(broadcast_rate=0.5, min_rate=0.5, max_concurrency=2)
+        await limiter.start()
+        slow_low_task: asyncio.Task[str] | None = None
+        try:
+            async def ok_low() -> str:
+                return "low"
+
+            async def ok_high() -> str:
+                return "high"
+
+            # First P1 consumes the immediate slot and sets a 2.0s interval for the next P1.
+            self.assertEqual(await limiter.run(priority=1, coro_factory=ok_low), "low")
+
+            slow_low_task = asyncio.create_task(limiter.run(priority=1, coro_factory=ok_low))
+            await asyncio.sleep(0.02)
+
+            high_result = await asyncio.wait_for(
+                limiter.run(priority=0, coro_factory=ok_high),
+                timeout=0.3,
+            )
+            self.assertEqual(high_result, "high")
+            self.assertFalse(slow_low_task.done())
+        finally:
+            await limiter.stop()
+            if slow_low_task is not None:
+                await asyncio.gather(slow_low_task, return_exceptions=True)
+
+    async def test_timedelta_retry_after_and_unstarted_fallback(self) -> None:
+        limiter = PriorityOutboundLimiter(broadcast_rate=20.0, min_rate=5.0, max_rate=26.0)
+
+        async def direct_call() -> str:
+            return "direct"
+
+        # Before start(), run() executes directly as a safe fallback.
+        self.assertEqual(await limiter.run(priority=1, coro_factory=direct_call), "direct")
+
+        initial_rate = limiter.current_broadcast_rate
+        await limiter.start()
+        try:
+            attempts = 0
+
+            async def flaky_timedelta() -> str:
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    raise RetryAfter(timedelta(seconds=0.05))
+                return "ok"
+
+            result = await limiter.run(priority=1, coro_factory=flaky_timedelta, retry_on_flood=True)
+            self.assertEqual(result, "ok")
+            self.assertEqual(attempts, 2)
+            self.assertLess(limiter.current_broadcast_rate, initial_rate)
+        finally:
+            await limiter.stop()
 
 
 if __name__ == "__main__":

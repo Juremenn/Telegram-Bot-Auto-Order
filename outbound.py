@@ -161,9 +161,9 @@ class PriorityOutboundLimiter:
                 if not self._running:
                     break
                 await self._semaphore.acquire()
-                if not self._running:
+                if not self._running or self._flood_resume_at > loop.time():
                     self._semaphore.release()
-                    break
+                    continue
                 item = self._pop_next_live(self._high_queue)
                 if item is None:
                     self._semaphore.release()
@@ -187,9 +187,9 @@ class PriorityOutboundLimiter:
                         continue
 
                 await self._semaphore.acquire()
-                if not self._running:
+                if not self._running or self._flood_resume_at > loop.time():
                     self._semaphore.release()
-                    break
+                    continue
 
                 # Re-check high priority after acquiring semaphore so priority=0
                 # preempts queued broadcast work as soon as a slot frees up.
@@ -199,10 +199,6 @@ class PriorityOutboundLimiter:
                         self._semaphore.release()
                         continue
                     self._spawn_worker(item)
-                    continue
-
-                if self._flood_resume_at > loop.time():
-                    self._semaphore.release()
                     continue
 
                 item = self._pop_next_live(self._low_queue)
