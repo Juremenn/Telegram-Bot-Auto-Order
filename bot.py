@@ -43,7 +43,8 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
-from telegram.constants import ParseMode, ChatAction
+from telegram.constants import ParseMode
+from telegram.request import HTTPXRequest
 
 import config
 import database as db
@@ -208,17 +209,25 @@ async def _send_menu_photo(
 
     sent = None
     try:
-        sent = await _dispatch(source, with_effect=True)
+        sent = await _dispatch(source, with_effect=bool(effect_id))
     except Exception:
-        # Fallback jika file_id kadaluarsa atau effect_id tidak didukung
-        _menu_photo_cache["file_id"] = None
-        fallback_bytes = _menu_photo_cache.get("bytes")
-        if fallback_bytes:
+        # Pisahkan kegagalan message_effect_id dari invalidasi file_id
+        if effect_id:
             try:
-                sent = await _dispatch(fallback_bytes, with_effect=False)
+                sent = await _dispatch(source, with_effect=False)
             except Exception:
+                sent = None
+        if sent is None and isinstance(source, str):
+            _menu_photo_cache["file_id"] = None
+            fallback_bytes = _menu_photo_cache.get("bytes")
+            if fallback_bytes:
+                try:
+                    sent = await _dispatch(fallback_bytes, with_effect=False)
+                except Exception:
+                    return False
+            else:
                 return False
-        else:
+        elif sent is None:
             return False
 
     if sent and getattr(sent, "photo", None):
@@ -525,11 +534,6 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         log_admin(user, "Menjalankan perintah /start")
     else:
         log_customer(user, "Membuka bot (/start)")
-
-    try:
-        await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
-    except Exception:
-        pass
 
     # Simpan/perbarui user di database
     db.upsert_user(
@@ -3689,9 +3693,19 @@ def create_application() -> Application:
     """Buat dan konfigurasi Application bot."""
     global _app
 
+    request = HTTPXRequest(
+        connection_pool_size=32,
+        pool_timeout=10.0,
+        connect_timeout=10.0,
+        read_timeout=20.0,
+        write_timeout=20.0,
+    )
+
     application = (
         Application.builder()
         .token(config.TELEGRAM_BOT_TOKEN)
+        .request(request)
+        .concurrent_updates(True)
         .post_init(post_init)
         .post_shutdown(post_shutdown)
         .build()

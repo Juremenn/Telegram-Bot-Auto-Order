@@ -121,6 +121,8 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_orders_user   ON orders(user_id);
             CREATE INDEX IF NOT EXISTS idx_orders_ref    ON orders(order_ref);
             CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
+            CREATE INDEX IF NOT EXISTS idx_orders_paykita ON orders(paykita_id);
+            CREATE INDEX IF NOT EXISTS idx_orders_pending_status ON orders(status, created_at);
             CREATE INDEX IF NOT EXISTS idx_stocks_prod   ON product_stocks(product_id, is_used);
         """)
 
