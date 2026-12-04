@@ -294,6 +294,214 @@ class TestBroadcastManager(unittest.IsolatedAsyncioTestCase):
         active_users = await db.get_all_active_users_async()
         self.assertEqual([u["telegram_id"] for u in active_users], [603])
 
+    async def test_broadcast_confirm_reply_keyboard_navigates_and_clears_state(self) -> None:
+        admin_id = config.ADMIN_TELEGRAM_ID
+        await db.set_admin_state_async(admin_id, "BROADCAST_CONFIRM", {"broadcast_text": "Halo"})
+
+        user = SimpleNamespace(id=admin_id, username="owner", full_name="Owner")
+        message = SimpleNamespace(text=bot._BTN_MAIN_MENU, reply_text=AsyncMock(), delete=AsyncMock())
+        update = SimpleNamespace(
+            effective_user=user,
+            effective_chat=SimpleNamespace(id=admin_id),
+            message=message,
+            callback_query=None,
+        )
+        context = SimpleNamespace(
+            bot=SimpleNamespace(send_message=AsyncMock(), delete_message=AsyncMock()),
+            user_data={"admin_state": "BROADCAST_CONFIRM", "broadcast_text": "Halo"},
+        )
+
+        show_main_mock = AsyncMock()
+        with (
+            patch.object(bot, "_cleanup_catalog_messages", AsyncMock()),
+            patch.object(bot, "_clear_reply_keyboard", AsyncMock()),
+            patch.object(bot, "_show_main_menu", show_main_mock),
+        ):
+            await bot.handle_text_input(update, context)
+
+        show_main_mock.assert_awaited_once()
+        self.assertNotIn("admin_state", context.user_data)
+        self.assertNotIn("broadcast_text", context.user_data)
+        state, _ = await db.get_admin_state_async(admin_id)
+        self.assertEqual(state, "")
+
+    async def test_broadcast_confirm_text_input_replies_with_confirmation_prompt(self) -> None:
+        admin_id = config.ADMIN_TELEGRAM_ID
+        await db.set_admin_state_async(admin_id, "BROADCAST_CONFIRM", {"broadcast_text": "Halo"})
+
+        user = SimpleNamespace(id=admin_id, username="owner", full_name="Owner")
+        reply_mock = AsyncMock()
+        message = SimpleNamespace(text="tes pesan biasa", reply_text=reply_mock)
+        update = SimpleNamespace(
+            effective_user=user,
+            effective_chat=SimpleNamespace(id=admin_id),
+            message=message,
+            callback_query=None,
+        )
+        context = SimpleNamespace(
+            bot=SimpleNamespace(),
+            user_data={"admin_state": "BROADCAST_CONFIRM", "broadcast_text": "Halo"},
+        )
+
+        await bot.handle_text_input(update, context)
+
+        reply_mock.assert_awaited_once()
+        kwargs = reply_mock.call_args.kwargs
+        markup = kwargs.get("reply_markup")
+        self.assertIsNotNone(markup)
+        callbacks = [btn.callback_data for row in markup.inline_keyboard for btn in row]
+        self.assertIn("admin_bcast:send", callbacks)
+        self.assertIn("admin_cancel:stock:0", callbacks)
+
+    async def test_broadcast_send_early_returns_and_clear_admin_state_clear_broadcast_state(self) -> None:
+        admin_id = config.ADMIN_TELEGRAM_ID
+
+        # 1. _clear_admin_state must also remove broadcast_text
+        context_clear = SimpleNamespace(
+            user_data={"admin_state": "BROADCAST_CONFIRM", "broadcast_text": "Old"}
+        )
+        await db.set_admin_state_async(admin_id, "BROADCAST_CONFIRM", {"broadcast_text": "Old"})
+        await bot._clear_admin_state(admin_id, context_clear)
+        self.assertNotIn("broadcast_text", context_clear.user_data)
+        self.assertNotIn("admin_state", context_clear.user_data)
+
+        # 2. Early return when bcast_text is missing must clear stale BROADCAST_CONFIRM
+        await db.set_admin_state_async(admin_id, "BROADCAST_CONFIRM", {})
+        query = MagicMock()
+        query.data = "admin_bcast:send"
+        query.message = SimpleNamespace(
+            chat_id=admin_id, message_id=10, text="Pratinjau", caption=None, photo=None, animation=None
+        )
+        query.edit_message_text = AsyncMock()
+        update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=admin_id, username="owner", full_name="Owner"),
+            effective_chat=SimpleNamespace(id=admin_id),
+            callback_query=query,
+            message=None,
+        )
+        context = SimpleNamespace(
+            bot=SimpleNamespace(send_message=AsyncMock()),
+            user_data={"admin_state": "BROADCAST_CONFIRM"},
+        )
+
+        orig_mgr = bot._broadcast_manager
+        bot._broadcast_manager = None
+        try:
+            await bot._handle_admin_broadcast_send(update, context)
+        finally:
+            bot._broadcast_manager = orig_mgr
+
+        self.assertNotIn("admin_state", context.user_data)
+        state, _ = await db.get_admin_state_async(admin_id)
+        self.assertEqual(state, "")
+
+        # 3. Early return when another broadcast is running must also clear BROADCAST_CONFIRM
+        await db.set_admin_state_async(admin_id, "BROADCAST_CONFIRM", {"broadcast_text": "New"})
+        context2 = SimpleNamespace(
+            bot=SimpleNamespace(send_message=AsyncMock()),
+            user_data={"admin_state": "BROADCAST_CONFIRM", "broadcast_text": "New"},
+        )
+        fake_running_mgr = SimpleNamespace(is_running=True)
+        bot._broadcast_manager = fake_running_mgr
+        try:
+            await bot._handle_admin_broadcast_send(update, context2)
+        finally:
+            bot._broadcast_manager = orig_mgr
+
+        self.assertNotIn("admin_state", context2.user_data)
+        self.assertNotIn("broadcast_text", context2.user_data)
+        state2, _ = await db.get_admin_state_async(admin_id)
+        self.assertEqual(state2, "")
+
+    async def test_broadcast_input_rejects_over_4096_and_handles_near_limit_preview(self) -> None:
+        admin_id = config.ADMIN_TELEGRAM_ID
+        user = SimpleNamespace(id=admin_id, username="owner", full_name="Owner")
+
+        # 1. Text > 4096 chars gets explicit length error (not misleading HTML error)
+        over_text = "A" * 4100
+        reply_over = AsyncMock()
+        update_over = SimpleNamespace(
+            effective_user=user,
+            effective_chat=SimpleNamespace(id=admin_id),
+            message=SimpleNamespace(text=over_text, reply_text=reply_over),
+            callback_query=None,
+        )
+        context_over = SimpleNamespace(
+            bot=SimpleNamespace(),
+            user_data={"admin_state": "BROADCAST_INPUT"},
+        )
+        await bot.handle_text_input(update_over, context_over)
+        reply_over.assert_awaited_once()
+        sent_err = reply_over.call_args.args[0]
+        self.assertIn("4096", sent_err)
+        self.assertEqual(context_over.user_data.get("admin_state"), "BROADCAST_INPUT")
+
+        # 2. Text of 4000 chars (<= 4096, but preview wrapper > 4096) succeeds
+        near_limit_text = "B" * 4000
+
+        async def strict_reply(text, **kwargs):
+            if len(text) > 4096:
+                raise BadRequest("Message is too long")
+            return SimpleNamespace(chat_id=admin_id, message_id=77)
+
+        reply_near = AsyncMock(side_effect=strict_reply)
+        update_near = SimpleNamespace(
+            effective_user=user,
+            effective_chat=SimpleNamespace(id=admin_id),
+            message=SimpleNamespace(text=near_limit_text, reply_text=reply_near),
+            callback_query=None,
+        )
+        context_near = SimpleNamespace(
+            bot=SimpleNamespace(),
+            user_data={"admin_state": "BROADCAST_INPUT"},
+        )
+        await bot.handle_text_input(update_near, context_near)
+        self.assertEqual(context_near.user_data.get("admin_state"), "BROADCAST_CONFIRM")
+        self.assertEqual(context_near.user_data.get("broadcast_text"), near_limit_text)
+
+    async def test_cmd_start_clears_stale_broadcast_confirm_state_for_admin(self) -> None:
+        admin_id = config.ADMIN_TELEGRAM_ID
+        await db.set_admin_state_async(admin_id, "BROADCAST_CONFIRM", {"broadcast_text": "Halo"})
+
+        user = SimpleNamespace(id=admin_id, username="owner", full_name="Owner", first_name="Owner")
+        update = SimpleNamespace(
+            effective_user=user,
+            effective_chat=SimpleNamespace(id=admin_id),
+            message=SimpleNamespace(reply_text=AsyncMock()),
+        )
+        context = SimpleNamespace(
+            bot=SimpleNamespace(),
+            user_data={"admin_state": "BROADCAST_CONFIRM", "broadcast_text": "Halo"},
+        )
+
+        with (
+            patch.object(bot, "_clear_reply_keyboard", AsyncMock()),
+            patch.object(bot, "_send_menu_photo", AsyncMock(return_value=True)),
+        ):
+            await bot.cmd_start(update, context)
+
+        self.assertNotIn("admin_state", context.user_data)
+        self.assertNotIn("broadcast_text", context.user_data)
+        state, _ = await db.get_admin_state_async(admin_id)
+        self.assertEqual(state, "")
+
+    async def test_broadcast_unexpected_job_error_notifies_admin(self) -> None:
+        async def fake_send(kwargs: dict):
+            return SimpleNamespace(chat_id=kwargs["chat_id"], message_id=1)
+
+        fake_bot = _FakeBot(fake_send)
+        mgr = BroadcastManager(bot=fake_bot, limiter=self.limiter, checkpoint_interval=2)
+        try:
+            with patch.object(db, "get_all_active_users_async", AsyncMock(side_effect=RuntimeError("db boom"))):
+                await mgr.enqueue_and_start(admin_id=config.ADMIN_TELEGRAM_ID, text="Hello")
+                await mgr.wait_current_job()
+        finally:
+            await mgr.stop()
+
+        admin_msgs = [c for c in fake_bot.calls if c["chat_id"] == config.ADMIN_TELEGRAM_ID]
+        self.assertEqual(len(admin_msgs), 1)
+        self.assertIn("gagal", admin_msgs[0]["text"].lower())
+
 
 if __name__ == "__main__":
     unittest.main()

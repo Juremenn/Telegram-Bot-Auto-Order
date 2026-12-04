@@ -1,6 +1,7 @@
 import asyncio
 from datetime import timedelta
 import unittest
+from unittest.mock import patch
 
 from telegram.error import RetryAfter
 
@@ -175,6 +176,60 @@ class TestPriorityOutboundLimiter(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result, "ok")
             self.assertEqual(attempts, 2)
             self.assertLess(limiter.current_broadcast_rate, initial_rate)
+        finally:
+            await limiter.stop()
+
+    async def test_wait_until_high_or_timeout_handles_py310_asyncio_timeout_error(self) -> None:
+        """On Python 3.10 asyncio.TimeoutError does not inherit from builtin TimeoutError."""
+
+        class _Py310AsyncioTimeoutError(Exception):
+            pass
+
+        limiter = PriorityOutboundLimiter(broadcast_rate=20.0, min_rate=5.0, max_rate=26.0)
+        await limiter.start()
+        try:
+            async def fake_wait_for(coro, timeout=None):
+                coro.close()
+                raise _Py310AsyncioTimeoutError()
+
+            with (
+                patch.object(asyncio, "TimeoutError", _Py310AsyncioTimeoutError),
+                patch.object(asyncio, "wait_for", side_effect=fake_wait_for),
+            ):
+                await limiter._wait_until_high_or_timeout(0.05)
+        finally:
+            await limiter.stop()
+
+    async def test_dispatcher_crash_fails_queued_futures_and_allows_recovery(self) -> None:
+        limiter = PriorityOutboundLimiter(broadcast_rate=20.0, max_concurrency=2)
+        await limiter.start()
+        try:
+            with patch.object(limiter, "_pop_next_live", side_effect=RuntimeError("boom")):
+                with self.assertRaises(RuntimeError):
+                    await asyncio.wait_for(
+                        limiter.run(priority=1, coro_factory=lambda: asyncio.sleep(0, result="x")),
+                        timeout=0.5,
+                    )
+
+            # Subsequent call must not deadlock even while dispatcher is down.
+            async def fallback_call() -> str:
+                return "fallback"
+
+            result = await asyncio.wait_for(
+                limiter.run(priority=0, coro_factory=fallback_call),
+                timeout=0.5,
+            )
+            self.assertEqual(result, "fallback")
+
+            # Restarting the limiter must bring the dispatcher back alive.
+            await limiter.start()
+            self.assertIsNotNone(limiter._dispatcher_task)
+            self.assertFalse(limiter._dispatcher_task.done())
+            result2 = await asyncio.wait_for(
+                limiter.run(priority=1, coro_factory=fallback_call),
+                timeout=0.5,
+            )
+            self.assertEqual(result2, "fallback")
         finally:
             await limiter.stop()
 

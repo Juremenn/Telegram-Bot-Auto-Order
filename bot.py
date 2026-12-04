@@ -121,7 +121,9 @@ def _user_tag(user) -> str:
     """Format string identitas pengguna: @username (ID) atau FullName (ID)."""
     if not user:
         return "Unknown"
-    uname = f"@{user.username}" if user.username else user.full_name
+    username = getattr(user, "username", None)
+    full_name = getattr(user, "full_name", None) or "User"
+    uname = f"@{username}" if username else full_name
     return f"{uname} ({user.id})"
 
 def log_customer(user, message: str) -> None:
@@ -580,6 +582,7 @@ async def _clear_admin_state(user_id: int | None, context: ContextTypes.DEFAULT_
     """Bersihkan state input admin di memory dan database."""
     context.user_data.pop("admin_state", None)
     context.user_data.pop("new_product", None)
+    context.user_data.pop("broadcast_text", None)
     if user_id:
         await db.clear_admin_state_async(user_id)
 
@@ -596,6 +599,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     if _is_admin(user.id):
         log_admin(user, "Menjalankan perintah /start")
+        await _clear_admin_state(user.id, context)
     else:
         log_customer(user, "Membuka bot (/start)")
 
@@ -631,6 +635,8 @@ async def cmd_products(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     """Handler /products - tampilkan daftar produk"""
     user = update.effective_user
     if user:
+        if _is_admin(user.id):
+            await _clear_admin_state(user.id, context)
         log_customer(user, "Melihat daftar produk (/products)")
     await _show_product_list(update, context, edit=False)
 
@@ -660,7 +666,78 @@ async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("⛔ Anda bukan owner/admin bot ini.")
         return
     log_admin(user, "Membuka Panel Owner (/admin)")
+    await _clear_admin_state(user.id, context)
     await _show_admin_stock_list(update, context, edit=False)
+
+
+async def _send_broadcast_preview(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    user: Any,
+    text: str,
+    *,
+    retry_prompt: bool = False,
+) -> None:
+    """Validasi panjang & HTML teks broadcast, lalu tampilkan pratinjau konfirmasi."""
+    cancel_kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("❌ Batal", callback_data="admin_cancel:stock:0")],
+    ])
+    if len(text) > 4096:
+        await update.message.reply_text(
+            f"❌ <b>Pesan broadcast terlalu panjang!</b>\n\n"
+            f"Panjang teks Anda: <b>{len(text)} karakter</b> (batas maksimal Telegram: <b>4096 karakter</b>).\n"
+            f"Silakan persingkat teks lalu kirimkan kembali:",
+            reply_markup=cancel_kb,
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    user_count = await db.get_active_user_count_async()
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🚀 Ya, Kirim Broadcast", callback_data="admin_bcast:send")],
+        [InlineKeyboardButton("❌ Batal", callback_data="admin_cancel:stock:0")],
+    ])
+    preview_text = (
+        f"📢 <b>Pratinjau Pesan Broadcast</b>\n\n"
+        f"━━━━━━━━━━━━━━━━━━━━━\n"
+        f"{text}\n"
+        f"━━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"👥 Target Penerima: <b>{user_count} Pengguna Aktif</b>\n\n"
+        f"Apakah Anda yakin ingin mengirim pesan broadcast ini sekarang?"
+    )
+    try:
+        if len(preview_text) <= 4096:
+            await update.message.reply_text(
+                preview_text,
+                reply_markup=keyboard,
+                parse_mode=ParseMode.HTML,
+            )
+        else:
+            # Teks valid (<= 4096) namun melebihi batas bila digabung header pratinjau:
+            # kirim isi pesan dulu untuk validasi HTML penuh, lalu kirim tombol konfirmasi.
+            await update.message.reply_text(
+                text,
+                parse_mode=ParseMode.HTML,
+            )
+            await update.message.reply_text(
+                f"📢 <b>Konfirmasi Pengiriman Broadcast</b>\n\n"
+                f"👥 Target Penerima: <b>{user_count} Pengguna Aktif</b>\n\n"
+                f"Apakah Anda yakin ingin mengirim pesan di atas sekarang?",
+                reply_markup=keyboard,
+                parse_mode=ParseMode.HTML,
+            )
+        context.user_data["broadcast_text"] = text
+        context.user_data["admin_state"] = "BROADCAST_CONFIRM"
+        await db.set_admin_state_async(user.id, "BROADCAST_CONFIRM", {"broadcast_text": text})
+    except Exception as e:
+        suffix = "\nSilakan kirimkan kembali teks broadcast:" if retry_prompt else ""
+        await update.message.reply_text(
+            f"❌ <b>Format HTML pesan tidak valid!</b>\n\n"
+            f"Detail error: <code>{html.escape(str(e))}</code>\n\n"
+            f"Pastikan semua tag (seperti <code>&lt;b&gt;</code>, <code>&lt;i&gt;</code>, <code>&lt;code&gt;</code>) ditutup dengan benar.{suffix}",
+            reply_markup=cancel_kb if retry_prompt else None,
+            parse_mode=ParseMode.HTML,
+        )
 
 
 async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -673,35 +750,7 @@ async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     log_admin(user, "Memicu perintah /broadcast")
     if context.args:
         text = " ".join(context.args)
-        user_count = await db.get_user_count_async()
-        keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🚀 Ya, Kirim Broadcast", callback_data="admin_bcast:send")],
-            [InlineKeyboardButton("❌ Batal", callback_data="admin_cancel:stock:0")],
-        ])
-        preview_text = (
-            f"📢 <b>Pratinjau Pesan Broadcast</b>\n\n"
-            f"━━━━━━━━━━━━━━━━━━━━━\n"
-            f"{text}\n"
-            f"━━━━━━━━━━━━━━━━━━━━━\n\n"
-            f"👥 Target Penerima: <b>{user_count} Pengguna</b>\n\n"
-            f"Apakah Anda yakin ingin mengirim pesan broadcast ini sekarang?"
-        )
-        try:
-            await update.message.reply_text(
-                preview_text,
-                reply_markup=keyboard,
-                parse_mode=ParseMode.HTML,
-            )
-            context.user_data["broadcast_text"] = text
-            context.user_data["admin_state"] = "BROADCAST_CONFIRM"
-            await db.set_admin_state_async(user.id, "BROADCAST_CONFIRM", {"broadcast_text": text})
-        except Exception as e:
-            await update.message.reply_text(
-                f"❌ <b>Format HTML pesan tidak valid!</b>\n\n"
-                f"Detail error: <code>{html.escape(str(e))}</code>\n\n"
-                f"Pastikan semua tag (seperti <code>&lt;b&gt;</code>, <code>&lt;i&gt;</code>, <code>&lt;code&gt;</code>) ditutup dengan benar.",
-                parse_mode=ParseMode.HTML,
-            )
+        await _send_broadcast_preview(update, context, user, text, retry_prompt=False)
     else:
         await _handle_admin_broadcast_start(update, context)
 
@@ -745,6 +794,12 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     if action != "buy_custom":
         context.user_data.pop("user_state", None)
+
+    if user and _is_admin(user.id) and action in (
+        "menu", "product", "buy", "buy_qty", "buy_custom",
+        "buy_confirm", "order", "cancel_order", "back", "admin_promo",
+    ):
+        await _clear_admin_state(user.id, context)
 
     match action:
         case "menu":
@@ -1226,6 +1281,7 @@ async def cmd_promo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("⛔ Perintah ini hanya untuk admin/owner.")
         return
     log_admin(user, "Menjalankan /promo — generate pesan promo katalog")
+    await _clear_admin_state(user.id, context)
     await _show_admin_promo_preview(update, context, edit=False)
 
 
@@ -1616,17 +1672,19 @@ async def _handle_admin_broadcast_start(update: Update, context: ContextTypes.DE
     if user is None or not _is_admin(user.id):
         return
 
+    log_admin(user, "Membuka menu Broadcast Pesan")
+    context.user_data.pop("broadcast_text", None)
     context.user_data["admin_state"] = "BROADCAST_INPUT"
     await db.set_admin_state_async(user.id, "BROADCAST_INPUT", {})
 
-    user_count = await db.get_user_count_async()
+    user_count = await db.get_active_user_count_async()
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("❌ Batal", callback_data="admin_cancel:stock:0")]
     ])
 
     text = (
         f"📢 <b>Kirim Pesan Broadcast (Owner)</b>\n\n"
-        f"👥 Total Sasaran: <b>{user_count} Pengguna Terdaftar</b>\n\n"
+        f"👥 Total Sasaran: <b>{user_count} Pengguna Aktif</b>\n\n"
         f"Silakan ketik dan kirimkan <b>Teks Pesan Broadcast</b> yang ingin dikirimkan ke semua pengguna:\n\n"
         f"💡 <i>Mendukung format HTML seperti <b>tebal</b>, <i>miring</i>, <a href='https://example.com'>link</a>, dan <code>kode</code>.</i>"
     )
@@ -1644,6 +1702,7 @@ async def _handle_admin_broadcast_send(update: Update, context: ContextTypes.DEF
         return
 
     if _broadcast_manager is not None and _broadcast_manager.is_running:
+        await _clear_admin_state(user.id, context)
         await _safe_edit_or_send_text(
             update,
             context,
@@ -1658,12 +1717,11 @@ async def _handle_admin_broadcast_send(update: Update, context: ContextTypes.DEF
             bcast_text = state_data.get("broadcast_text", "")
 
     if not bcast_text:
+        await _clear_admin_state(user.id, context)
         await _safe_edit_or_send_text(update, context, text="❌ Pesan broadcast tidak ditemukan atau sudah kadaluarsa.")
         return
 
-    context.user_data.pop("admin_state", None)
-    context.user_data.pop("broadcast_text", None)
-    await db.clear_admin_state_async(user.id)
+    await _clear_admin_state(user.id, context)
 
     if _outbound_limiter is None:
         _outbound_limiter = PriorityOutboundLimiter()
@@ -1672,6 +1730,7 @@ async def _handle_admin_broadcast_send(update: Update, context: ContextTypes.DEF
     await _outbound_limiter.start()
 
     total_users = await db.get_active_user_count_async()
+    log_admin(user, f"Memulai broadcast ke {total_users} pengguna aktif")
 
     status_msg = await _safe_edit_or_send_text(
         update, context,
@@ -2017,25 +2076,32 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         data = context.user_data.get("new_product", {})
         if not state:
             state, db_data = await db.get_admin_state_async(user.id)
-            if db_data and not data:
-                context.user_data["new_product"] = db_data
-                data = db_data
+            if db_data:
+                if state == "BROADCAST_CONFIRM" and "broadcast_text" in db_data:
+                    context.user_data["broadcast_text"] = db_data["broadcast_text"]
+                elif not data:
+                    context.user_data["new_product"] = db_data
+                    data = db_data
 
     # ── 2. Navigasi Reply Keyboard Katalog Produk (1, 2, Refresh, Menu Utama) ─
-    if not state:
-        if text == _BTN_MAIN_MENU:
-            log_customer(user, "Kembali ke Menu Utama (Reply Keyboard)")
-            await _cleanup_catalog_messages(update, context)
-            await _clear_reply_keyboard(context.bot, update.effective_chat.id, context, force=True)
-            await _show_main_menu(update, context, force_new=True)
-            return
+    if text == _BTN_MAIN_MENU:
+        if state and _is_admin(user.id):
+            await _clear_admin_state(user.id, context)
+        log_customer(user, "Kembali ke Menu Utama (Reply Keyboard)")
+        await _cleanup_catalog_messages(update, context)
+        await _clear_reply_keyboard(context.bot, update.effective_chat.id, context, force=True)
+        await _show_main_menu(update, context, force_new=True)
+        return
 
-        if text == _BTN_CATALOG_REFRESH:
-            log_customer(user, "Refresh daftar produk (Reply Keyboard)")
-            await _cleanup_catalog_messages(update, context)
-            await _show_product_list(update, context, edit=False, force_new=True)
-            return
+    if text == _BTN_CATALOG_REFRESH:
+        if state and _is_admin(user.id):
+            await _clear_admin_state(user.id, context)
+        log_customer(user, "Refresh daftar produk (Reply Keyboard)")
+        await _cleanup_catalog_messages(update, context)
+        await _show_product_list(update, context, edit=False, force_new=True)
+        return
 
+    if not state or state == "BROADCAST_CONFIRM":
         if text.isdigit():
             idx = int(text)
             index_map = context.user_data.get("product_index_map") or {}
@@ -2046,6 +2112,8 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                     prod_id = all_prods[idx - 1]["id"]
 
             if prod_id is not None:
+                if state and _is_admin(user.id):
+                    await _clear_admin_state(user.id, context)
                 log_customer(user, f"Memilih produk nomor #{idx} (Reply Keyboard)")
                 await _cleanup_catalog_messages(update, context)
                 await _show_product_detail(update, context, product_id=prod_id)
@@ -2347,36 +2415,23 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     # 12. Input Pesan Broadcast ke Semua Pengguna
     if state == "BROADCAST_INPUT":
-        user_count = await db.get_user_count_async()
+        await _send_broadcast_preview(update, context, user, text, retry_prompt=True)
+        return
+
+    # 13. Menunggu Konfirmasi Broadcast (jangan telan teks secara diam-diam)
+    if state == "BROADCAST_CONFIRM":
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("🚀 Ya, Kirim Broadcast", callback_data="admin_bcast:send")],
+            [InlineKeyboardButton("✏️ Ganti Teks Broadcast", callback_data="admin_bcast:start")],
             [InlineKeyboardButton("❌ Batal", callback_data="admin_cancel:stock:0")],
         ])
-        preview_text = (
-            f"📢 <b>Pratinjau Pesan Broadcast</b>\n\n"
-            f"━━━━━━━━━━━━━━━━━━━━━\n"
-            f"{text}\n"
-            f"━━━━━━━━━━━━━━━━━━━━━\n\n"
-            f"👥 Target Penerima: <b>{user_count} Pengguna</b>\n\n"
-            f"Apakah Anda yakin ingin mengirim pesan broadcast ini sekarang?"
+        await update.message.reply_text(
+            "⚠️ <b>Broadcast sedang menunggu konfirmasi!</b>\n\n"
+            "Silakan klik tombol <b>🚀 Ya, Kirim Broadcast</b> untuk mengirim, "
+            "<b>✏️ Ganti Teks Broadcast</b> untuk menulis ulang, atau <b>❌ Batal</b> untuk membatalkan.",
+            reply_markup=keyboard,
+            parse_mode=ParseMode.HTML,
         )
-        try:
-            await update.message.reply_text(
-                preview_text,
-                reply_markup=keyboard,
-                parse_mode=ParseMode.HTML,
-            )
-            context.user_data["broadcast_text"] = text
-            context.user_data["admin_state"] = "BROADCAST_CONFIRM"
-            await db.set_admin_state_async(user.id, "BROADCAST_CONFIRM", {"broadcast_text": text})
-        except Exception as e:
-            await update.message.reply_text(
-                f"❌ <b>Format HTML pesan tidak valid!</b>\n\n"
-                f"Detail error: <code>{html.escape(str(e))}</code>\n\n"
-                f"Pastikan semua tag (seperti <code>&lt;b&gt;</code>, <code>&lt;i&gt;</code>, <code>&lt;code&gt;</code>) ditutup dengan benar.\n"
-                f"Silakan kirimkan kembali teks broadcast:",
-                parse_mode=ParseMode.HTML,
-            )
         return
 
 

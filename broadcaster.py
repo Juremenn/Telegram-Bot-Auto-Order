@@ -229,6 +229,38 @@ class BroadcastManager:
         except Exception:
             logger.exception("Gagal mengirim laporan selesai broadcast ke admin %s", admin_id)
 
+    async def _send_error_report(
+        self,
+        admin_id: int,
+        job_id: int,
+        sent_count: int,
+        fail_count: int,
+        total_users: int,
+    ) -> None:
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("⚙️ Panel Owner", callback_data="admin:stock")],
+            [InlineKeyboardButton("🏠 Menu Utama", callback_data="menu:main")],
+        ])
+        report_text = (
+            f"❌ <b>Broadcast Gagal di Tengah Jalan (Job #{job_id})</b>\n\n"
+            f"✅ Terkirim Sebelum Error : <b>{sent_count}</b>\n"
+            f"❌ Gagal / Diblokir : <b>{fail_count}</b>\n"
+            f"📊 Total Sasaran : <b>{total_users} Pengguna</b>\n\n"
+            f"<i>Checkpoint terakhir telah disimpan. Silakan cek log terminal untuk detail error.</i>"
+        )
+        try:
+            await self._limiter.run(
+                priority=0,
+                coro_factory=lambda: self._bot.send_message(
+                    chat_id=admin_id,
+                    text=report_text,
+                    reply_markup=keyboard,
+                    parse_mode=ParseMode.HTML,
+                ),
+            )
+        except Exception:
+            logger.exception("Gagal mengirim laporan error broadcast ke admin %s", admin_id)
+
     async def _run_job(
         self,
         job_id: int,
@@ -236,6 +268,8 @@ class BroadcastManager:
         status_message_id: int | None,
     ) -> None:
         job_loaded = False
+        admin_id: int | None = None
+        total_users = 0
         last_user_id = 0
         sent_count = 0
         fail_count = 0
@@ -253,6 +287,13 @@ class BroadcastManager:
             sent_count = int(job["sent_count"] or 0)
             fail_count = int(job["fail_count"] or 0)
             job_loaded = True
+
+            logger.info(
+                "Memulai broadcast job %s (target=%s, resume_after=%s)",
+                job_id,
+                total_users,
+                last_user_id,
+            )
 
             users = await db.get_all_active_users_async(after_user_id=last_user_id)
             effective_chunk = max(1, min(self._chunk_size, self._checkpoint_interval))
@@ -314,6 +355,13 @@ class BroadcastManager:
                 sent_count=sent_count,
                 fail_count=fail_count,
             )
+            logger.info(
+                "Broadcast job %s selesai: sent=%s fail=%s total=%s",
+                job_id,
+                sent_count,
+                fail_count,
+                total_users,
+            )
             await self._send_final_report(admin_id, sent_count, fail_count, total_users)
         except asyncio.CancelledError:
             if job_loaded:
@@ -346,6 +394,14 @@ class BroadcastManager:
                     logger.warning(
                         "Gagal menyimpan checkpoint broadcast setelah error (job_id=%s)",
                         job_id,
+                    )
+                if admin_id is not None:
+                    await self._send_error_report(
+                        admin_id,
+                        job_id,
+                        sent_count,
+                        fail_count,
+                        total_users,
                     )
         finally:
             if self._active_job_id == job_id:
