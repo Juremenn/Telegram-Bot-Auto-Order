@@ -309,6 +309,115 @@ class TestChannelInvoiceReliability(unittest.IsolatedAsyncioTestCase):
         fake_bot.send_photo.assert_awaited_once()
         self.assertEqual(fake_bot.send_photo.await_args.kwargs["chat_id"], "@nelstores")
 
+    async def test_send_channel_invoice_records_message_id_in_orders_table(self) -> None:
+        """Successful channel invoice post must persist channel_invoice_msg_id on the order row."""
+        order = await self._create_order("ORD-PERSIST-001")
+        fake_bot = SimpleNamespace(
+            send_photo=AsyncMock(return_value=SimpleNamespace(chat_id="@nelstores", message_id=4321)),
+            send_message=AsyncMock(),
+        )
+        bot._app = SimpleNamespace(bot=fake_bot)
+
+        ok, err = await bot._send_channel_invoice("ORD-PERSIST-001", order)
+        self.assertTrue(ok)
+        self.assertEqual(err, "")
+
+        updated = await db.get_order_by_ref_async("ORD-PERSIST-001")
+        self.assertIsNotNone(updated)
+        self.assertEqual(updated["channel_invoice_msg_id"], 4321)
+
+    async def test_cmd_invoice_resends_completed_order_and_guards_duplicates(self) -> None:
+        """Owner can post missing invoice via /invoice <ref>, non-admin is rejected, duplicate requires force."""
+        order = await self._create_order("ORD-20261207-E36C30")
+        await db.update_order_fulfillment_async("ORD-20261207-E36C30", "<code>acc:pass</code>")
+
+        fake_bot = SimpleNamespace(
+            send_photo=AsyncMock(return_value=SimpleNamespace(chat_id="@nelstores", message_id=8801)),
+            send_message=AsyncMock(),
+        )
+        bot._app = SimpleNamespace(bot=fake_bot)
+
+        # Non-admin must be rejected
+        non_admin_msg = SimpleNamespace(reply_text=AsyncMock())
+        non_admin_update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=12345, username="buyer", full_name="Buyer"),
+            message=non_admin_msg,
+        )
+        await bot.cmd_invoice(non_admin_update, SimpleNamespace(args=["ORD-20261207-E36C30"], user_data={}))
+        fake_bot.send_photo.assert_not_awaited()
+        self.assertIn("bukan owner", non_admin_msg.reply_text.await_args.args[0].lower())
+
+        # Admin resends missing invoice for already-COMPLETED order
+        admin_msg = SimpleNamespace(reply_text=AsyncMock())
+        admin_update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=config.ADMIN_TELEGRAM_ID, username="owner", full_name="Owner"),
+            message=admin_msg,
+        )
+        await bot.cmd_invoice(admin_update, SimpleNamespace(args=["ORD-20261207-E36C30"], user_data={}))
+        fake_bot.send_photo.assert_awaited_once()
+        self.assertIn("berhasil", admin_msg.reply_text.await_args.args[0].lower())
+
+        # Second call without force should not double-post
+        admin_msg2 = SimpleNamespace(reply_text=AsyncMock())
+        admin_update2 = SimpleNamespace(
+            effective_user=SimpleNamespace(id=config.ADMIN_TELEGRAM_ID, username="owner", full_name="Owner"),
+            message=admin_msg2,
+        )
+        await bot.cmd_invoice(admin_update2, SimpleNamespace(args=["ORD-20261207-E36C30"], user_data={}))
+        self.assertEqual(fake_bot.send_photo.await_count, 1)
+        self.assertIn("force", admin_msg2.reply_text.await_args.args[0].lower())
+
+        # Call with force allows intentional repost
+        admin_msg3 = SimpleNamespace(reply_text=AsyncMock())
+        admin_update3 = SimpleNamespace(
+            effective_user=SimpleNamespace(id=config.ADMIN_TELEGRAM_ID, username="owner", full_name="Owner"),
+            message=admin_msg3,
+        )
+        await bot.cmd_invoice(admin_update3, SimpleNamespace(args=["ORD-20261207-E36C30", "force"], user_data={}))
+        self.assertEqual(fake_bot.send_photo.await_count, 2)
+
+    async def test_cmd_invoice_lists_recent_paid_orders_and_callback_posts_invoice(self) -> None:
+        """Running /invoice without args lists recent paid orders with 1-click admin_inv callback buttons."""
+        await self._create_order("ORD-20261207-E36C30")
+        await db.update_order_fulfillment_async("ORD-20261207-E36C30", "<code>acc:pass</code>")
+
+        fake_bot = SimpleNamespace(
+            send_photo=AsyncMock(return_value=SimpleNamespace(chat_id="@nelstores", message_id=9901)),
+            send_message=AsyncMock(),
+        )
+        bot._app = SimpleNamespace(bot=fake_bot)
+
+        admin_msg = SimpleNamespace(reply_text=AsyncMock())
+        admin_update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=config.ADMIN_TELEGRAM_ID, username="owner", full_name="Owner"),
+            message=admin_msg,
+        )
+        await bot.cmd_invoice(admin_update, SimpleNamespace(args=[], user_data={}))
+        admin_msg.reply_text.assert_awaited_once()
+        list_text = admin_msg.reply_text.await_args.args[0]
+        reply_markup = admin_msg.reply_text.await_args.kwargs["reply_markup"]
+        self.assertIn("ORD-20261207-E36C30", list_text)
+        callback_datas = [btn.callback_data for row in reply_markup.inline_keyboard for btn in row]
+        self.assertIn("admin_inv:ORD-20261207-E36C30", callback_datas)
+
+        # Clicking the callback posts the invoice to @nelstores
+        query = SimpleNamespace(
+            data="admin_inv:ORD-20261207-E36C30",
+            answer=AsyncMock(),
+            message=SimpleNamespace(reply_text=AsyncMock(), chat_id=config.ADMIN_TELEGRAM_ID, text="", caption="", photo=[]),
+            edit_message_text=AsyncMock(),
+            bot=fake_bot,
+        )
+        cb_update = SimpleNamespace(
+            callback_query=query,
+            effective_user=SimpleNamespace(id=config.ADMIN_TELEGRAM_ID, username="owner", full_name="Owner"),
+            effective_chat=SimpleNamespace(id=config.ADMIN_TELEGRAM_ID),
+        )
+        await bot.callback_handler(cb_update, SimpleNamespace(bot=fake_bot, user_data={}))
+        fake_bot.send_photo.assert_awaited_once()
+        updated = await db.get_order_by_ref_async("ORD-20261207-E36C30")
+        self.assertEqual(updated["channel_invoice_msg_id"], 9901)
+
 
 if __name__ == "__main__":
     unittest.main()

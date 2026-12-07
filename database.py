@@ -274,6 +274,7 @@ def init_db() -> None:
                 fulfillment     TEXT,   -- hasil fulfillment (lisensi, akun, dsb.)
                 chat_id         INTEGER, -- Telegram chat_id
                 message_id      INTEGER, -- Telegram message_id untuk pin & auto update
+                channel_invoice_msg_id INTEGER, -- Telegram message_id invoice di channel
                 created_at      TEXT NOT NULL DEFAULT (datetime('now')),
                 paid_at         TEXT,
                 completed_at    TEXT,
@@ -341,12 +342,14 @@ def init_db() -> None:
         if "delivery_content" not in cols:
             conn.execute("ALTER TABLE products ADD COLUMN delivery_content TEXT DEFAULT ''")
 
-        # Migrasi: pastikan kolom chat_id dan message_id ada di orders
+        # Migrasi: pastikan kolom chat_id, message_id, dan channel_invoice_msg_id ada di orders
         cols_orders = [r["name"] for r in conn.execute("PRAGMA table_info(orders)").fetchall()]
         if "chat_id" not in cols_orders:
             conn.execute("ALTER TABLE orders ADD COLUMN chat_id INTEGER")
         if "message_id" not in cols_orders:
             conn.execute("ALTER TABLE orders ADD COLUMN message_id INTEGER")
+        if "channel_invoice_msg_id" not in cols_orders:
+            conn.execute("ALTER TABLE orders ADD COLUMN channel_invoice_msg_id INTEGER")
 
         # Bersihkan item stok yang sudah pernah terjual dari pool
         conn.execute("DELETE FROM product_stocks WHERE is_used = 1")
@@ -1683,6 +1686,33 @@ async def update_order_telegram_msg_async(order_ref: str, chat_id: int, message_
         )
 
     await _run_write(_op)
+
+
+async def update_order_channel_invoice_async(order_ref: str, message_id: int) -> None:
+    """Simpan message_id invoice yang berhasil diposting ke channel."""
+    async def _op(conn: aiosqlite.Connection) -> None:
+        await _exec_write(
+            conn,
+            "UPDATE orders SET channel_invoice_msg_id = ? WHERE order_ref = ?",
+            (message_id, order_ref),
+        )
+
+    await _run_write(_op)
+
+
+async def get_recent_paid_orders_async(limit: int = 10) -> list[aiosqlite.Row]:
+    """Ambil daftar order lunas terbaru beserta nama produk dan status invoice channel."""
+    return await _fetch_all(
+        """
+        SELECT o.*, COALESCE(p.name, 'Produk') AS product_name
+        FROM orders o
+        LEFT JOIN products p ON o.product_id = p.id
+        WHERE o.status IN ('PAID', 'COMPLETED')
+        ORDER BY o.id DESC
+        LIMIT ?
+        """,
+        (limit,),
+    )
 
 
 async def get_pending_orders_with_msg_async() -> list[aiosqlite.Row]:

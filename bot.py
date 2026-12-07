@@ -753,6 +753,105 @@ async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await _show_admin_stock_list(update, context, edit=False)
 
 
+async def _resend_order_invoice_for_admin(order_ref: str, *, force: bool = False) -> tuple[bool, str]:
+    """Kirim atau kirim ulang invoice channel untuk order tertentu (khusus admin)."""
+    order = await db.get_order_by_ref_async(order_ref)
+    if order is None:
+        return False, f"❌ Order <code>{html.escape(order_ref)}</code> tidak ditemukan."
+
+    status = str(order["status"] or "").upper()
+    if status not in ("PAID", "COMPLETED"):
+        return (
+            False,
+            f"⚠️ Order <code>{html.escape(order_ref)}</code> masih berstatus <b>{html.escape(status)}</b> (belum lunas).",
+        )
+
+    existing_msg_id = (
+        order["channel_invoice_msg_id"]
+        if "channel_invoice_msg_id" in order.keys()
+        else None
+    )
+    if existing_msg_id and not force:
+        return (
+            False,
+            (
+                f"ℹ️ Invoice untuk <code>{html.escape(order_ref)}</code> sudah tercatat terkirim "
+                f"(msg_id: <code>{existing_msg_id}</code>).\n"
+                f"Gunakan <code>/invoice {html.escape(order_ref)} force</code> jika ingin kirim ulang."
+            ),
+        )
+
+    channel = _normalize_channel_id(getattr(config, "FORCE_SUB_CHANNEL", "@nelstores"))
+    if not channel:
+        return False, "⚠️ <code>FORCE_SUB_CHANNEL</code> di file <code>.env</code> kosong."
+
+    ok, err = await _send_channel_invoice(order_ref, order, notify_admin_on_error=False)
+    if ok:
+        return (
+            True,
+            f"✅ Invoice order <code>{html.escape(order_ref)}</code> berhasil diposting ke <code>{html.escape(channel)}</code>!",
+        )
+    return (
+        False,
+        (
+            f"❌ Gagal mengirim invoice <code>{html.escape(order_ref)}</code> ke "
+            f"<code>{html.escape(channel)}</code>:\n<code>{html.escape(err[:300])}</code>"
+        ),
+    )
+
+
+async def cmd_invoice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handler /invoice [ORDER_REF] [force] - Kirim ulang invoice order lunas ke channel (Owner only)."""
+    user = update.effective_user
+    if user is None or not _is_admin(user.id):
+        if user:
+            log_customer(user, "Mencoba mengakses /invoice (Ditolak: Bukan Owner)")
+        await update.message.reply_text("⛔ Anda bukan owner/admin bot ini.")
+        return
+
+    await _clear_admin_state(user.id, context)
+    args = getattr(context, "args", None) or []
+
+    if args:
+        order_ref = str(args[0]).strip().upper()
+        force = len(args) > 1 and str(args[1]).strip().lower() in ("force", "-f", "--force")
+        log_admin(user, f"Memicu /invoice {order_ref}" + (" (force)" if force else ""))
+        _ok, feedback = await _resend_order_invoice_for_admin(order_ref, force=force)
+        await update.message.reply_text(feedback, parse_mode=ParseMode.HTML)
+        return
+
+    recent = await db.get_recent_paid_orders_async(limit=8)
+    if not recent:
+        await update.message.reply_text(
+            "📭 Belum ada order berstatus PAID/COMPLETED.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    lines = [
+        "🧾 <b>Kirim / Kirim Ulang Invoice Channel</b>\n",
+        "Pilih order di bawah untuk langsung posting ke channel, atau ketik:\n"
+        "<code>/invoice &lt;ORDER_REF&gt;</code>\n",
+    ]
+    buttons: list[list[InlineKeyboardButton]] = []
+    for row in recent:
+        ref = row["order_ref"]
+        amount = row["final_amount"] or row["base_amount"] or 0
+        prod_name = html.escape(str(row["product_name"] or "Produk")[:36])
+        sent_id = row["channel_invoice_msg_id"] if "channel_invoice_msg_id" in row.keys() else None
+        badge = "✅" if sent_id else "⏳"
+        lines.append(f"{badge} <code>{html.escape(ref)}</code> — {prod_name} ({_fmt_rupiah(amount)})")
+        btn_prefix = "🔁 Repost" if sent_id else "🧾 Kirim"
+        cb = f"admin_inv:{ref}:force" if sent_id else f"admin_inv:{ref}"
+        buttons.append([InlineKeyboardButton(f"{btn_prefix} {ref}", callback_data=cb)])
+
+    await update.message.reply_text(
+        "\n".join(lines),
+        reply_markup=InlineKeyboardMarkup(buttons),
+        parse_mode=ParseMode.HTML,
+    )
+
+
 async def _send_broadcast_preview(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -982,6 +1081,16 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 await _show_admin_promo_preview(update, context)
             elif sub_action == "send":
                 await _handle_admin_promo_send(update, context)
+        case "admin_inv":
+            order_ref = parts[1].strip().upper() if len(parts) > 1 else ""
+            force = len(parts) > 2 and parts[2].strip().lower() == "force"
+            if not order_ref:
+                await query.answer("❌ Order Ref tidak valid.", show_alert=True)
+            else:
+                await query.answer("⏳ Mengirim invoice ke channel...")
+                _ok, feedback = await _resend_order_invoice_for_admin(order_ref, force=force)
+                if query.message:
+                    await query.message.reply_text(feedback, parse_mode=ParseMode.HTML)
         case _:
             await _safe_edit_or_send_text(update, context, text="❓ Aksi tidak dikenali.")
 
@@ -3834,15 +3943,21 @@ async def _send_channel_with_retry(coro_factory, *, max_attempts: int = 3) -> An
             await asyncio.sleep(float(attempt))
 
 
-async def _send_channel_invoice(order_ref: str, order) -> None:
+async def _send_channel_invoice(
+    order_ref: str,
+    order,
+    *,
+    notify_admin_on_error: bool = True,
+) -> tuple[bool, str]:
     """
     Kirim invoice / struk transaksi sukses beserta gambar JPG ke channel Telegram (@nelstores).
     Otomatis menyensor username pembeli dan menjaga privasi detail akun/lisensi.
+    Mengembalikan (berhasil, pesan_error).
     """
     channel = _normalize_channel_id(getattr(config, "FORCE_SUB_CHANNEL", "@nelstores"))
     if not channel:
         logger.warning("FORCE_SUB_CHANNEL kosong, skip kirim invoice channel untuk order %s", order_ref)
-        return
+        return False, "FORCE_SUB_CHANNEL kosong"
 
     bot_instance: Bot | None = None
     try:
@@ -3919,10 +4034,10 @@ async def _send_channel_invoice(order_ref: str, order) -> None:
             buf.name = "invoice.jpg"
             return buf
 
-        posted_via_photo = False
+        sent_msg = None
         if photo_bytes:
             try:
-                await _send_channel_with_retry(
+                sent_msg = await _send_channel_with_retry(
                     lambda: bot_instance.send_photo(
                         chat_id=channel,
                         photo=_make_photo_buffer(),
@@ -3931,7 +4046,6 @@ async def _send_channel_invoice(order_ref: str, order) -> None:
                         parse_mode=ParseMode.HTML,
                     )
                 )
-                posted_via_photo = True
             except Exception:
                 logger.exception(
                     "Gagal kirim foto invoice %s ke %s; mencoba fallback teks",
@@ -3939,8 +4053,8 @@ async def _send_channel_invoice(order_ref: str, order) -> None:
                     channel,
                 )
 
-        if not posted_via_photo:
-            await _send_channel_with_retry(
+        if sent_msg is None:
+            sent_msg = await _send_channel_with_retry(
                 lambda: bot_instance.send_message(
                     chat_id=channel,
                     text=invoice_text,
@@ -3949,12 +4063,20 @@ async def _send_channel_invoice(order_ref: str, order) -> None:
                 )
             )
 
+        msg_id = getattr(sent_msg, "message_id", None)
+        if isinstance(msg_id, int):
+            try:
+                await db.update_order_channel_invoice_async(order_ref, msg_id)
+            except Exception:
+                logger.warning("Gagal mencatat channel_invoice_msg_id untuk order %s", order_ref)
+
         log_invoice(f"Struk order {order_ref} ({prod_name_raw}) berhasil diposting ke {channel}")
+        return True, ""
     except Exception as e:
         logger.exception("Gagal posting invoice %s ke channel %s", order_ref, channel)
         log_error(f"Gagal posting invoice {order_ref} ke channel {channel}", str(e))
         admin_id = getattr(config, "ADMIN_TELEGRAM_ID", None)
-        if bot_instance is not None and admin_id:
+        if notify_admin_on_error and bot_instance is not None and admin_id:
             try:
                 err_preview = html.escape(str(e)[:300])
                 await _dispatch_priority_high(
@@ -3971,6 +4093,7 @@ async def _send_channel_invoice(order_ref: str, order) -> None:
                 )
             except Exception:
                 logger.exception("Gagal mengirim notifikasi error invoice %s ke admin", order_ref)
+        return False, str(e)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -3994,11 +4117,12 @@ async def post_init(application: Application) -> None:
         BotCommand("products", "Lihat daftar produk"),
         BotCommand("status",   "Cek status pesanan"),
     ]
-    # Command khusus admin (termasuk /admin & /broadcast) hanya untuk Owner
+    # Command khusus admin (termasuk /admin, /broadcast, /promo, /invoice) hanya untuk Owner
     admin_commands = public_commands + [
         BotCommand("admin",     "👑 Panel Owner (Kelola Produk & Stok)"),
         BotCommand("broadcast", "📢 Broadcast pesan ke semua pengguna"),
         BotCommand("promo",     "📣 Generate pesan promo katalog produk"),
+        BotCommand("invoice",   "🧾 Kirim / kirim ulang invoice order ke channel"),
     ]
     try:
         await application.bot.set_my_commands(public_commands, scope=BotCommandScopeDefault())
@@ -4166,6 +4290,7 @@ def create_application() -> Application:
     application.add_handler(CommandHandler("admin",     cmd_admin))
     application.add_handler(CommandHandler("broadcast", cmd_broadcast))
     application.add_handler(CommandHandler("promo",     cmd_promo))
+    application.add_handler(CommandHandler("invoice",   cmd_invoice))
     application.add_handler(CallbackQueryHandler(callback_handler))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_input))
 
