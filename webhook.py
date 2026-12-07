@@ -14,6 +14,7 @@ Cara menjalankan:
 
 from contextlib import asynccontextmanager
 import logging
+import sys
 
 from fastapi import BackgroundTasks, FastAPI, Request, HTTPException, status
 from fastapi.responses import JSONResponse
@@ -24,6 +25,20 @@ import paykita
 logger = logging.getLogger(__name__)
 
 
+def _get_bot_module():
+    """Ambil modul bot aktif agar embedded webhook tidak double-import bot.py saat dijalankan sebagai __main__."""
+    main_mod = sys.modules.get("__main__")
+    if (
+        main_mod is not None
+        and getattr(main_mod, "_app", None) is not None
+        and hasattr(main_mod, "execute_order_fulfillment")
+    ):
+        sys.modules.setdefault("bot", main_mod)
+        return main_mod
+    import bot as bot_module
+    return bot_module
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     """Inisialisasi DB saat startup dan tutup resource HTTP/Bot saat shutdown."""
@@ -32,16 +47,18 @@ async def _lifespan(_app: FastAPI):
     logger.info("Webhook server siap. Menunggu event dari PayKita...")
     yield
     is_standalone = True
+    bot_module = None
     try:
-        import bot as bot_module
+        bot_module = _get_bot_module()
         is_standalone = bot_module._app is None
     except Exception:
         is_standalone = True
 
     if is_standalone:
         try:
-            from bot import close_standalone_bot
-            await close_standalone_bot()
+            if bot_module is None:
+                bot_module = _get_bot_module()
+            await bot_module.close_standalone_bot()
         except Exception:
             logger.exception("Gagal menutup standalone Bot client saat shutdown")
         try:
@@ -217,12 +234,12 @@ async def _run_fulfillment(order_ref: str, order) -> None:
     BUG-03: Menggunakan execute_order_fulfillment dari bot.py untuk menghindari
     duplikasi logika antara webhook dan auto-check polling.
     """
-    # Impor lazy untuk menghindari circular import antara bot.py ↔ webhook.py
+    # Impor lazy & reuse modul __main__ saat embedded untuk menghindari split-brain bot._app
     try:
-        from bot import execute_order_fulfillment
+        bot_module = _get_bot_module()
 
         # BUG-01/11: execute_order_fulfillment sudah punya idempotency guard internal
-        await execute_order_fulfillment(
+        await bot_module.execute_order_fulfillment(
             order_ref=order_ref,
             order=order,
             send_notification=True,   # webhook path → kirim notif ke user

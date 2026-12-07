@@ -22,7 +22,7 @@ import json
 import re
 import html
 from typing import Any
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import qrcode
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from telegram import (
@@ -46,6 +46,7 @@ from telegram.ext import (
     filters,
 )
 from telegram.constants import ParseMode
+from telegram.error import NetworkError, RetryAfter, TimedOut
 from telegram.request import HTTPXRequest
 
 import config
@@ -60,6 +61,10 @@ logger = logging.getLogger(__name__)
 _app: Application | None = None
 # Standalone Bot client (dipakai oleh webhook.py jika dijalankan terpisah dari bot.py)
 _standalone_bot: Bot | None = None
+_standalone_bot_lock: asyncio.Lock | None = None
+_standalone_bot_lock_loop: asyncio.AbstractEventLoop | None = None
+# Strong references untuk task background (mis. invoice channel) agar tidak di-GC & error tercatat
+_background_tasks: set[asyncio.Task[Any]] = set()
 # Embedded FastAPI/Uvicorn webhook server (dijalankan otomatis bersama bot.py)
 _webhook_server: Any = None
 _webhook_task: asyncio.Task | None = None
@@ -73,30 +78,108 @@ _outbound_limiter: PriorityOutboundLimiter | None = None
 _broadcast_manager: BroadcastManager | None = None
 
 
-async def _dispatch_priority_high(coro_factory):
+def _build_telegram_request() -> HTTPXRequest:
+    """Bangun HTTPXRequest dengan pool dan timeout yang tangguh untuk media/upload."""
+    return HTTPXRequest(
+        connection_pool_size=32,
+        pool_timeout=10.0,
+        connect_timeout=10.0,
+        read_timeout=20.0,
+        write_timeout=20.0,
+    )
+
+
+def _get_standalone_bot_lock() -> asyncio.Lock:
+    """Ambil lock inisialisasi standalone Bot untuk event loop yang sedang aktif."""
+    global _standalone_bot_lock, _standalone_bot_lock_loop
+    loop = asyncio.get_running_loop()
+    if _standalone_bot_lock is None or _standalone_bot_lock_loop is not loop:
+        _standalone_bot_lock = asyncio.Lock()
+        _standalone_bot_lock_loop = loop
+    return _standalone_bot_lock
+
+
+def _on_background_task_done(task: asyncio.Task[Any]) -> None:
+    """Lepas referensi task selesai dan catat exception yang tidak tertangani."""
+    _background_tasks.discard(task)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.error("Background task %s gagal: %s", task.get_name(), exc, exc_info=exc)
+
+
+def _schedule_background_task(coro, *, name: str = ""):
+    """Jadwalkan task background dengan strong reference dan pelaporan error."""
+    if _app is not None:
+        task = _app.create_task(coro)
+    else:
+        task = asyncio.create_task(coro, name=name or None)
+    if isinstance(task, asyncio.Task):
+        _background_tasks.add(task)
+        task.add_done_callback(_on_background_task_done)
+    return task
+
+
+async def _drain_background_tasks(timeout: float = 5.0) -> None:
+    """Tunggu task background aktif (mis. pengiriman invoice) selesai sebelum shutdown."""
+    pending = [t for t in list(_background_tasks) if not t.done()]
+    if not pending:
+        return
+    try:
+        await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=timeout)
+    except (asyncio.TimeoutError, TimeoutError):
+        logger.warning("Timeout menunggu %d background task selesai saat shutdown.", len(pending))
+
+
+async def _dispatch_priority_high(coro_factory, *, retry_on_flood: bool = False):
     """Jalankan panggilan Telegram interaktif melalui lane prioritas tinggi (P0)."""
     if _outbound_limiter is not None:
-        return await _outbound_limiter.run(priority=0, coro_factory=coro_factory)
+        return await _outbound_limiter.run(
+            priority=0,
+            coro_factory=coro_factory,
+            retry_on_flood=retry_on_flood,
+        )
     return await coro_factory()
 
 
 async def _get_bot() -> Bot:
-    """Ambil Bot dari Application jika aktif, atau buat standalone Bot untuk webhook."""
+    """Ambil Bot dari Application jika aktif, atau buat standalone Bot secara aman & terserialisasi."""
     global _standalone_bot
     if _app is not None:
         return _app.bot
-    if _standalone_bot is None:
-        _standalone_bot = Bot(token=config.TELEGRAM_BOT_TOKEN)
-        await _standalone_bot.initialize()
-    return _standalone_bot
+    if _standalone_bot is not None:
+        return _standalone_bot
+
+    async with _get_standalone_bot_lock():
+        if _app is not None:
+            return _app.bot
+        if _standalone_bot is None:
+            candidate = Bot(
+                token=config.TELEGRAM_BOT_TOKEN,
+                request=_build_telegram_request(),
+            )
+            try:
+                await candidate.initialize()
+            except BaseException:
+                try:
+                    await candidate.shutdown()
+                except Exception:
+                    pass
+                raise
+            _standalone_bot = candidate
+        return _standalone_bot
 
 
 async def close_standalone_bot() -> None:
     """Tutup standalone Bot client saat webhook server shutdown."""
-    global _standalone_bot
+    global _standalone_bot, _standalone_bot_lock, _standalone_bot_lock_loop
+    await _drain_background_tasks()
     if _standalone_bot is not None:
         await _standalone_bot.shutdown()
         _standalone_bot = None
+    _standalone_bot_lock = None
+    _standalone_bot_lock_loop = None
 
 # ══════════════════════════════════════════════════════════════════════════════
 # ── Terminal ANSI Colors & Beautiful Logger ───────────────────────────────────
@@ -3009,10 +3092,10 @@ async def _execute_order_fulfillment_with_status(
 
     # 📢 Kirim invoice bukti pembelian ke channel @nelstores (hanya 1x per order berkat atomic DB lock)
     try:
-        if _app is not None:
-            _app.create_task(_send_channel_invoice(order_ref, order))
-        else:
-            asyncio.create_task(_send_channel_invoice(order_ref, order))
+        _schedule_background_task(
+            _send_channel_invoice(order_ref, order),
+            name=f"channel-invoice-{order_ref}",
+        )
     except Exception as err:
         logger.warning("Gagal memicu pengiriman invoice channel untuk ref %s: %s", order_ref, err)
 
@@ -3712,18 +3795,59 @@ async def generate_invoice_image_async(**kwargs: Any) -> io.BytesIO:
     return await asyncio.to_thread(generate_invoice_image, **kwargs)
 
 
+def _normalize_channel_id(raw_channel: str) -> str:
+    """Normalisasi target channel (username/@handle/t.me link/ID numerik)."""
+    ch = (raw_channel or "").strip()
+    if not ch:
+        return ""
+    for prefix in ("https://t.me/", "http://t.me/", "t.me/"):
+        if ch.lower().startswith(prefix):
+            ch = ch[len(prefix):].strip("/")
+            break
+    if not ch:
+        return ""
+    if ch.startswith("@"):
+        return ch
+    if ch.lstrip("-").isdigit():
+        return ch
+    return f"@{ch}"
+
+
+async def _send_channel_with_retry(coro_factory, *, max_attempts: int = 3) -> Any:
+    """Kirim request Telegram ke channel dengan retry terbatas untuk error jaringan/flood."""
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return await _dispatch_priority_high(coro_factory)
+        except RetryAfter as exc:
+            if attempt >= max_attempts:
+                raise
+            retry_after = exc.retry_after
+            wait_s = (
+                retry_after.total_seconds()
+                if isinstance(retry_after, timedelta)
+                else float(retry_after)
+            )
+            await asyncio.sleep(max(0.0, wait_s) + 0.3)
+        except (TimedOut, NetworkError):
+            if attempt >= max_attempts:
+                raise
+            await asyncio.sleep(float(attempt))
+
+
 async def _send_channel_invoice(order_ref: str, order) -> None:
     """
     Kirim invoice / struk transaksi sukses beserta gambar JPG ke channel Telegram (@nelstores).
     Otomatis menyensor username pembeli dan menjaga privasi detail akun/lisensi.
     """
-    channel = getattr(config, "FORCE_SUB_CHANNEL", "@nelstores").strip()
+    channel = _normalize_channel_id(getattr(config, "FORCE_SUB_CHANNEL", "@nelstores"))
     if not channel:
+        logger.warning("FORCE_SUB_CHANNEL kosong, skip kirim invoice channel untuk order %s", order_ref)
         return
 
-    bot_instance = await _get_bot()
-
+    bot_instance: Bot | None = None
     try:
+        bot_instance = await _get_bot()
+
         product = await db.get_product_async(order["product_id"], include_inactive=True)
         prod_name_raw = product["name"] if product else "Produk"
         prod_name_esc = html.escape(prod_name_raw)
@@ -3765,7 +3889,7 @@ async def _send_channel_invoice(order_ref: str, order) -> None:
             f"📅 <b>Waktu:</b> {waktu_str}\n"
             f"📊 <b>Status:</b> ✅ <b>PAID / LUNAS</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━\n"
-            f"✨ <i>Pesanan telah diproses & dikirim otomatis oleh bot.</i>\n"
+            f"✨ <i>Pesanan telah diproses &amp; dikirim otomatis oleh bot.</i>\n"
             f"🛍️ <i>Mau order juga? Klik tombol di bawah:</i>"
         )
 
@@ -3773,29 +3897,80 @@ async def _send_channel_invoice(order_ref: str, order) -> None:
             [InlineKeyboardButton("🛒 Beli Sekarang via Bot", url="https://t.me/Sonelzbot")]
         ])
 
-        # Generate gambar struk JPG otomatis
-        photo_bio = await generate_invoice_image_async(
-            order_ref=order_ref,
-            product_name=prod_name_raw,
-            qty=qty,
-            total_amount=total_amount,
-            buyer_name=buyer_text,
-            waktu_str=f"{waktu_str} WIB",
-            store_channel=channel,
-        )
-
-        await _dispatch_priority_high(
-            lambda: bot_instance.send_photo(
-                chat_id=channel,
-                photo=photo_bio,
-                caption=invoice_text,
-                reply_markup=keyboard,
-                parse_mode=ParseMode.HTML,
+        # Generate gambar struk JPG otomatis (jika Pillow gagal, fallback kirim invoice teks)
+        photo_bytes: bytes | None = None
+        try:
+            photo_bio = await generate_invoice_image_async(
+                order_ref=order_ref,
+                product_name=prod_name_raw,
+                qty=qty,
+                total_amount=total_amount,
+                buyer_name=buyer_text,
+                waktu_str=f"{waktu_str} WIB",
+                store_channel=channel,
             )
-        )
+            photo_bytes = photo_bio.getvalue()
+        except Exception:
+            logger.exception("Gagal merender gambar invoice %s; fallback ke invoice teks", order_ref)
+
+        def _make_photo_buffer() -> io.BytesIO:
+            assert photo_bytes is not None
+            buf = io.BytesIO(photo_bytes)
+            buf.name = "invoice.jpg"
+            return buf
+
+        posted_via_photo = False
+        if photo_bytes:
+            try:
+                await _send_channel_with_retry(
+                    lambda: bot_instance.send_photo(
+                        chat_id=channel,
+                        photo=_make_photo_buffer(),
+                        caption=invoice_text,
+                        reply_markup=keyboard,
+                        parse_mode=ParseMode.HTML,
+                    )
+                )
+                posted_via_photo = True
+            except Exception:
+                logger.exception(
+                    "Gagal kirim foto invoice %s ke %s; mencoba fallback teks",
+                    order_ref,
+                    channel,
+                )
+
+        if not posted_via_photo:
+            await _send_channel_with_retry(
+                lambda: bot_instance.send_message(
+                    chat_id=channel,
+                    text=invoice_text,
+                    reply_markup=keyboard,
+                    parse_mode=ParseMode.HTML,
+                )
+            )
+
         log_invoice(f"Struk order {order_ref} ({prod_name_raw}) berhasil diposting ke {channel}")
     except Exception as e:
+        logger.exception("Gagal posting invoice %s ke channel %s", order_ref, channel)
         log_error(f"Gagal posting invoice {order_ref} ke channel {channel}", str(e))
+        admin_id = getattr(config, "ADMIN_TELEGRAM_ID", None)
+        if bot_instance is not None and admin_id:
+            try:
+                err_preview = html.escape(str(e)[:300])
+                await _dispatch_priority_high(
+                    lambda: bot_instance.send_message(
+                        chat_id=admin_id,
+                        text=(
+                            f"⚠️ <b>Gagal Posting Invoice ke Channel</b>\n\n"
+                            f"🆔 Ref: <code>{html.escape(str(order_ref))}</code>\n"
+                            f"📢 Channel: <code>{html.escape(channel)}</code>\n"
+                            f"❌ Error: <code>{err_preview}</code>"
+                        ),
+                        parse_mode=ParseMode.HTML,
+                    )
+                )
+            except Exception:
+                logger.exception("Gagal mengirim notifikasi error invoice %s ke admin", order_ref)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -3848,6 +4023,9 @@ async def post_init(application: Application) -> None:
 def _start_embedded_webhook(application: Application) -> None:
     """Jalankan Uvicorn webhook server di background task bersama bot.py."""
     global _webhook_server, _webhook_task
+
+    if __name__ == "__main__":
+        sys.modules.setdefault("bot", sys.modules[__name__])
 
     if os.getenv("ENABLE_WEBHOOK", "true").strip().lower() in ("0", "false", "no"):
         logger.info("Embedded webhook dinonaktifkan oleh ENABLE_WEBHOOK.")
@@ -3926,6 +4104,7 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
 async def post_shutdown(application: Application) -> None:
     """Bersihkan resource koneksi eksternal dan sweeper saat bot shutdown."""
     global _payment_sweeper_task, _payment_sweeper_stop_event, _outbound_limiter, _broadcast_manager
+    await _drain_background_tasks()
     if _broadcast_manager is not None:
         try:
             await _broadcast_manager.stop()
@@ -3968,13 +4147,7 @@ def create_application() -> Application:
     """Buat dan konfigurasi Application bot."""
     global _app
 
-    request = HTTPXRequest(
-        connection_pool_size=32,
-        pool_timeout=10.0,
-        connect_timeout=10.0,
-        read_timeout=20.0,
-        write_timeout=20.0,
-    )
+    request = _build_telegram_request()
 
     application = (
         Application.builder()
@@ -4008,6 +4181,9 @@ def create_application() -> Application:
 # ══════════════════════════════════════════════════════════════════════════════
 
 def main() -> None:
+    if __name__ == "__main__":
+        sys.modules.setdefault("bot", sys.modules[__name__])
+
     logging.basicConfig(
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         level=logging.INFO,
